@@ -1,0 +1,57 @@
+[project]
+name = "ai-core"
+version = "0.1.0"
+description = "Streams AI core: business logic, REST API, in-app agent and MCP servers"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "aiomysql>=0.3.2",
+    "anthropic>=0.50",
+    "fastapi>=0.165.0",
+    "fastmcp~=4.2.6",
+    "openai>=1.0",
+    "pydantic-settings>=2.16.3",
+    "pyjwt[crypto]>=2.15.1",
+    "sqlalchemy[asyncio]>=2.1.9",
+    "tiktoken>=0.9",
+    "uvicorn[standard]>=0.54.0",
+]
+
+[build-system]
+requires = ["uv_build>=0.11.32,<0.12.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+    "ruff>=0.17.6",
+    "tach>=0.35.3",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 110
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "TID"]
+
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = ["fastapi.Depends", "fastmcp.dependencies.Depends"]
+
+# Frameworks may only be imported by the transport layers.
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"fastapi".msg = "FastAPI belongs in ai_core.api or ai_core.entrypoints only."
+"fastmcp".msg = "FastMCP belongs in ai_core.mcp or ai_core.entrypoints only."
+"starlette".msg = "Starlette belongs in ai_core.api or ai_core.entrypoints only."
+
+[tool.ruff.lint.per-file-ignores]
+"src/ai_core/api/**" = ["TID251"]
+"src/ai_core/mcp/**" = ["TID251"]
+"src/ai_core/entrypoints/**" = ["TID251"]
+"tests/**" = ["TID251"]

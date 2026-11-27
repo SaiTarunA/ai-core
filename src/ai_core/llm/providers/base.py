@@ -1,0 +1,44 @@
+"""The contract each provider adapter implements, and the request it receives."""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator, Callable, Sequence
+from dataclasses import dataclass
+from typing import Protocol
+
+from ai_core.llm.catalog import ModelSpec, ReasoningPlan
+from ai_core.llm.tools import ToolSpec
+from ai_core.llm.types import LLMResponse, Message, StreamEvent, ToolChoice, Usage
+
+UsageSink = Callable[[Usage], None]
+
+
+@dataclass(frozen=True, slots=True)
+class ProviderRequest:
+    model: ModelSpec
+    system: str
+    messages: Sequence[Message]
+    tools: Sequence[ToolSpec]  # type: ignore[type-arg]
+    tool_choice: ToolChoice
+    parallel_tool_calls: bool
+    max_output_tokens: int
+    temperature: float | None  # dropped for models that do not support it
+    reasoning: ReasoningPlan  # resolved for this model from the requested effort
+    web_search: bool  # add the provider's hosted web search tool
+
+
+class LLMProvider(Protocol):
+    name: str
+
+    async def generate(self, request: ProviderRequest) -> LLMResponse: ...
+
+    def stream(self, request: ProviderRequest, usage_sink: UsageSink) -> AsyncIterator[StreamEvent]:
+        """Text deltas, then one StreamCompleted. Reports usage to `usage_sink` as soon as it is
+        known, so a stream cut off early can still be billed for what it used."""
+        ...
+
+    async def count_tokens(self, model: ModelSpec, text: str) -> int:
+        """Input tokens `text` takes for `model`, as one user message."""
+        ...
+
+    async def close(self) -> None: ...

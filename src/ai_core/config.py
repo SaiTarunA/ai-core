@@ -1,0 +1,184 @@
+"""Application settings, loaded from environment variables prefixed with AI_CORE_.
+
+Each process has its own settings class, so it reads, and requires, only what it uses. v1 has
+one process (api, :8000); workers and phase-2 processes get their own class and file. Values
+are layered, later sources winning:
+
+1. `<config dir>/.env`: settings common to every process. No secrets.
+2. `<config dir>/.env.api`: the api process's own settings and secrets, readable only by its
+   OS user.
+3. Real environment variables.
+
+The config directory is `AI_CORE_CONFIG_DIR` (default: the working directory). Missing files
+are skipped.
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import os
+from functools import lru_cache
+from pathlib import Path
+from typing import Literal
+
+from cryptography.exceptions import UnsupportedAlgorithm
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+Environment = Literal["local", "dev", "staging", "production"]
+
+COMMON_ENV_FILE = ".env"
+API_ENV_FILE = ".env.api"
+
+
+def env_files(process_env_file: str) -> tuple[Path, Path]:
+    """The common file, then the process's own file (which overrides it)."""
+    config_dir = Path(os.environ.get("AI_CORE_CONFIG_DIR", "."))
+    return config_dir / COMMON_ENV_FILE, config_dir / process_env_file
+
+
+class CommonSettings(BaseSettings):
+    """Settings every process uses."""
+
+    # hide_input_in_errors: a misconfigured value (say, a private key pasted by mistake) must
+    # never be echoed into startup errors or logs.
+    # env_nested_delimiter: nested values can be set one per line, e.g.
+    # AI_CORE_MYSQL__STREAMS__PASSWORD=..., so secrets need not sit inside a JSON blob.
+    model_config = SettingsConfigDict(
+        env_prefix="AI_CORE_", env_nested_delimiter="__", extra="ignore", hide_input_in_errors=True
+    )
+
+    environment: Environment = "local"
+    service_name: str = "ai-core"
+    log_level: str = "INFO"
+
+
+class UserTokenKey(BaseModel):
+    """One public key of a caller allowed to sign user tokens, bound to that caller's issuer name.
+
+    The binding means a key can only vouch for tokens of its own caller: Node's key can never
+    sign a token claiming to come from another service, and the other way round.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    issuer: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{0,63}$")  # e.g. "streams-node"
+    public_key: str  # PEM, or single-line base64 DER
+
+
+class MySQLDatabase(BaseModel):
+    """Connection settings for one named MySQL database (e.g. "streams").
+
+    The same settings, and defaults, as the existing Streams projects' `DB_CONFIGS` entries:
+    `master` -> primary_hosts, `slave` -> replica_hosts, `connectionLimit` -> connection_limit,
+    `connectTimeout` -> connect_timeout. Reads go to the replicas, writes to the primaries,
+    hosts tried in order. The password is a secret: `.env.api` only.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    primary_hosts: list[str] = Field(min_length=1)
+    replica_hosts: list[str] = Field(min_length=1)
+    user: str = Field(min_length=1)
+    password: SecretStr
+    database: str = Field(pattern=r"^[A-Za-z0-9_]{1,64}$")  # the schema name, e.g. "streams"
+    # As in the existing projects: the pool keeps max(connection_limit, 50) connections per
+    # host (plus 20 overflow), and connect_timeout is how long (seconds) a query waits for one.
+    connection_limit: int = Field(default=10, ge=1)
+    connect_timeout: int = Field(default=30, gt=0)
+
+    @field_validator("primary_hosts", "replica_hosts")
+    @classmethod
+    def _unique_hosts(cls, hosts: list[str]) -> list[str]:
+        cleaned = [host.strip() for host in hosts]
+        if any(not host or any(c in host for c in "/@?# ") for host in cleaned):
+            raise ValueError("hosts must be plain host names or IP addresses")
+        return list(dict.fromkeys(cleaned))  # keep order, drop repeats
+
+
+class LLMSettings(BaseModel):
+    """Model providers. API keys are secrets: `.env.api` only. Which model each operation uses
+    is not here: it is in the committed `llm/operations.toml` (see llm/choices.py)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    openai_api_key: SecretStr | None = None
+    anthropic_api_key: SecretStr | None = None
+    timeout_seconds: float = Field(default=60, gt=0, le=600)  # per attempt
+    max_retries: int = Field(default=2, ge=0, le=5)  # the SDKs retry 408/409/429/5xx and network errors
+    # Emergency switch: every operation uses this model, whatever operations.toml says.
+    force_model: str | None = None
+
+
+# Client name of the in-process agent (context.IN_APP_AGENT_CLIENT); no caller may take it.
+_RESERVED_ISSUERS = frozenset({"in-app-agent"})
+
+
+class ApiSettings(CommonSettings):
+    """The api process (:8000): REST API for trusted callers (v1: the Node backend), in-app agent."""
+
+    enable_api_docs: bool = False  # never enable outside local development
+
+    # User tokens (ES256, ARCHITECTURE §5): short-lived JWTs that a trusted caller (v1: the Node
+    # backend) signs for the user it acts for. Public keys only: each private key exists only in
+    # its caller. Key id (the token's `kid` header) -> {issuer, public_key}. During a rotation a
+    # caller has two keys, otherwise one.
+    user_token_keys: dict[str, UserTokenKey] = {}
+    user_token_audience: str = "ai-core"
+    user_token_max_lifetime_seconds: int = Field(default=60, gt=0, le=60)
+    user_token_clock_skew_seconds: int = Field(default=5, ge=0, le=30)
+
+    # MySQL databases this process uses, by name (the name used in code, e.g. "streams").
+    # Per value: AI_CORE_MYSQL__STREAMS__PRIMARY_HOSTS='["10.0.0.5"]', ...__PASSWORD=...
+    mysql: dict[str, MySQLDatabase] = {}
+    # Attempts per host before moving to the next one (DB_FAILOVER_RETRY_COUNT).
+    mysql_failover_retry_count: int = Field(default=3, ge=1, le=10)
+
+    # Language models: AI_CORE_LLM__OPENAI_API_KEY=..., AI_CORE_LLM__FORCE_MODEL=...
+    llm: LLMSettings = LLMSettings()
+
+    @field_validator("mysql")
+    @classmethod
+    def _database_names(cls, databases: dict[str, MySQLDatabase]) -> dict[str, MySQLDatabase]:
+        for name in databases:
+            if not name.isidentifier() or not name.islower():
+                raise ValueError(f"MySQL database name {name!r} must be lowercase letters, digits, _")
+        return databases
+
+    @model_validator(mode="after")
+    def _check_environment_rules(self) -> ApiSettings:
+        for key_id, entry in self.user_token_keys.items():
+            if entry.issuer in _RESERVED_ISSUERS:
+                raise ValueError(f"AI_CORE_USER_TOKEN_KEYS[{key_id!r}]: issuer name is reserved")
+            try:
+                load_es256_public_key(entry.public_key)
+            except ValueError as exc:
+                raise ValueError(f"AI_CORE_USER_TOKEN_KEYS[{key_id!r}]: {exc}") from None
+        if self.environment != "local":
+            if self.enable_api_docs:
+                raise ValueError("AI_CORE_ENABLE_API_DOCS is only allowed when AI_CORE_ENVIRONMENT=local")
+            if not self.user_token_keys:
+                raise ValueError("AI_CORE_USER_TOKEN_KEYS must be set outside local")
+        return self
+
+
+def load_es256_public_key(text: str) -> ec.EllipticCurvePublicKey:
+    """Parse a P-256 public key given as PEM or as single-line base64 DER. Rejects anything else."""
+    try:
+        if text.lstrip().startswith("-----BEGIN"):
+            key = serialization.load_pem_public_key(text.strip().encode())
+        else:
+            key = serialization.load_der_public_key(base64.b64decode(text.strip(), validate=True))
+    except (ValueError, TypeError, binascii.Error, UnsupportedAlgorithm):
+        raise ValueError("not a valid public key (PEM or base64 DER)") from None
+    if not isinstance(key, ec.EllipticCurvePublicKey) or not isinstance(key.curve, ec.SECP256R1):
+        raise ValueError("must be an EC P-256 public key (ES256)")
+    return key
+
+
+@lru_cache
+def get_api_settings() -> ApiSettings:
+    return ApiSettings(_env_file=env_files(API_ENV_FILE))  # type: ignore[call-arg]

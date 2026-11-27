@@ -1,0 +1,29 @@
+# How every operation calls a model. Committed and reviewed with the code: a change here changes
+# cost and behaviour, so it goes through a pull request. Loaded at startup by llm/choices.py.
+#
+# The code only names an operation: Operation("chat_summary"). Everything else is here:
+#   [defaults]               what every operation starts from
+#   [operations.<name>]      only what differs for that operation; an empty entry = the defaults
+# Every operation used in code must have an entry here, or startup fails.
+#
+# Model: [operations.<name>].model, else defaults.model. AI_CORE_LLM__FORCE_MODEL (env) overrides
+# both for every operation: an emergency switch, e.g. during a provider outage.
+# For one model for every operation, set only defaults.model.
+#
+# Fields (models and prices: llm/catalog.py):
+#   model = "gpt-6-sol"
+#   max_output_tokens = 1000
+#   temperature = 0.2          # non-reasoning OpenAI models only; ignored by others
+#   effort = "low"             # none | minimal | low | medium | high | xhigh | max
+#   web_search = false         # the provider's hosted web search (sends queries outside Streams)
+#   parallel_tool_calls = true
+
+[defaults]
+model = "gpt-6-sol"
+max_output_tokens = 1000
+effort = "low"
+web_search = false
+
+# Operations are added here as features are migrated, e.g.:
+# [operations.drive_answer]
+# max_output_tokens = 1500

@@ -1,0 +1,352 @@
+# Streams AI: Architecture and Decisions (v1)
+
+This is the source of truth for how the Streams AI system is designed and why. Read it before
+changing anything structural. If a change would contradict a decision here, stop and ask.
+
+Status: proposed v1 design. Expected to evolve as we build; the security rules do not.
+
+**Phasing (decided 2026-11-26):** v1 ships the REST API (through the Node backend) and the
+in-app agent with the internal MCP server. **External MCP is phase 2**: mcp-edge, the ai-core
+public-tools process (:8001), OAuth 2.1 and token exchange need the auth service to build an
+OAuth server first. Their design below stays the target. Their code was removed from ai-core
+(2026-11-26) to keep v1 small; the mcp-edge repository is kept as it is, frozen. :8001 and the
+edge stay closed until phase 2.
+
+## 1. What we are building
+
+Streams is a multi-tenant team chat platform (like Slack or Teams). Many companies (tenants)
+share the infrastructure; each user belongs to exactly one tenant; within a tenant, users see
+different channels and files.
+
+The AI features (hybrid search, chat summaries, search answers with citations, document
+intelligence, an in-app assistant) are exposed three ways:
+
+1. **REST API** for the Streams web and mobile apps, always called through the existing
+   Streams **Node.js backend**, never by the apps directly.
+2. **Internal MCP server** for our own in-app AI agent: the full toolset, in-process.
+3. **Public MCP tools** for external AI clients (ChatGPT, Claude and others) through a
+   separate internet-facing **edge** service.
+
+Security is the top priority. Assume fast, automated attackers: defences must be automatic,
+and the exposed surface minimal.
+
+## 2. System overview
+
+```
+ Internet
+   │                                   │
+ External AI apps (ChatGPT, Claude)    Streams web / mobile apps
+   │ OAuth token (aud = mcp-edge)       │ Streams session
+   ▼                                   ▼
+ ┌─────────────┐   token exchange   ┌──────────────┐
+ │  mcp-edge   │◄──────────────────►│ Auth service │        ┌──────────────┐
+ │ (no creds)  │    (RFC 8693)      └──────────────┘        │ Node backend │ (existing)
+ └──────┬──────┘                                            └──────┬───────┘
+        │ exchanged JWT (aud = ai-core-public, ≤5 min)              │ Node-signed user JWT
+        │                                                           │ (aud = ai-core, ≤60 s)
+ ═══════╪════════════════ shared private network ══════════════════╪═══════════════
+        ▼                                                           ▼
+ ┌──────────────────────────── ai-core server ─────────────────────────────────────┐
+ │  public-tools process :8001          api process :8000                          │
+ │  /mcp/public (public tools only)     REST API + in-app agent                    │
+ │  scoped DB grants                    + internal MCP server (in-process only)    │
+ │                 features/ (business logic, authorization, tenant isolation)     │
+ └─────────────────────────────────────────┬───────────────────────────────────────┘
+                                           ▼
+                     MySQL · OpenSearch · Redis (accept ai-core only) · OpenAI
+                     Document parsing: sandboxed worker (no network, no credentials)
+```
+
+## 3. Services and processes
+
+| Component | Repo | Reachable from | Holds |
+|---|---|---|---|
+| **mcp-edge** (phase 2) | `mcp-edge` | Internet (HTTPS) | No data credentials, no signing keys. Only its own private key for token exchange |
+| **Node backend** (existing) | — | Internet (as today) | Its existing credentials + the private key that signs user tokens for ai-core |
+| **ai-core api process** `:8000` | `ai-core` | Node backend only | Full application DB access |
+| **ai-core public-tools process** `:8001` (phase 2) | `ai-core` | mcp-edge only | Scoped DB grants: only tables/writes public tools need |
+| **Document parsing worker** | `ai-core` | ai-core only | Nothing: no network, no credentials |
+| **Data servers** | — | ai-core only | — |
+
+The two ai-core processes run from the same build as **separate OS users**, each with its
+**own config file** readable only by that user (plus a shared common file that holds no
+secrets), and **separate OpenAI keys** with separate
+spending limits. Background workers (indexing, outbox, attachments) run as today.
+
+There is no DMZ: all servers share one private network. Isolation relies on **host firewalls**
+(see §7).
+
+## 4. Request paths
+
+**Streams apps (search, summaries, documents):** app → Node backend (checks the Streams
+session as today) → ai-core `:8000` REST (Node-signed user JWT) → feature services → response
+(streamed back through Node without buffering).
+
+**In-app assistant:** app → Node → ai-core `:8000` agent endpoint → agent → MCP client →
+internal MCP server, **all in-process** → tools run as the user (RequestContext bound from the
+REST request) → answer streamed back through Node. Risky actions become pending actions the
+user approves in the app (through Node).
+
+**External AI clients (phase 2):** ChatGPT → mcp-edge `/mcp` (OAuth token issued for the edge) →
+token exchange at the auth service → ai-core `:8001 /mcp/public` with the exchanged JWT →
+policy + permission checks → public tools → result back through the edge.
+
+## 5. Identity and tokens
+
+- **The tenant and user always come from a verified token.** Never from tool arguments,
+  query parameters, request bodies, headers set by other services, or anything an LLM produced.
+- **api process: user tokens signed by a trusted caller.** In v1 the only caller is the Node
+  backend (caller name `streams-node`). Node checks the user's Streams session (`xauthtoken` +
+  `agentid` against `authkeys`) exactly as it does today, then signs a short-lived JWT for that
+  user and sends it as `Authorization: Bearer <jwt>`, never in a query string. One fresh token
+  per request. Integration guide for callers: `docs/USER_TOKENS.md` (in ai-core).
+  - **Asymmetric keys (ES256, P-256).** Each private key exists only in its caller (Node: a file
+    readable only by Node's OS user). ai-core holds only public keys (`AI_CORE_USER_TOKEN_KEYS`,
+    by key id), so it can verify tokens but never create one. No shared secrets (HS256).
+  - **Each key is bound to one caller name** (`issuer`): a key only verifies tokens whose `iss`
+    is its own caller. A valid signature proves which caller sent the request and which user it
+    acts for: there is no separate service credential. `RequestContext.client` is that caller
+    name, so logs, audit and limits show which service called.
+  - **Claims:**
+
+    | Claim | Value |
+    |---|---|
+    | header `alg` / `kid` | `ES256` / the signing key's id (selects the public key; enables rotation) |
+    | `iss` / `aud` | The caller name (Node: `streams-node`) / `ai-core` |
+    | `sub` | The user's `im_archiveid` (string) |
+    | `site_id` / `agent_id` | The user's `siteid` / `agentid` (strings) |
+    | `site_name` | The site's unique name (≤ 50 chars), for billing records |
+    | `iat`, `exp` | Lifetime ≤ 60 s (5 s clock skew allowed) |
+    | `jti` | Unique token id (one-time use, enforced once Redis is in place) |
+
+  - **ai-core checks**, every one failing closed with the same generic 401 (the reason is
+    logged, never the token): size; `alg` pinned to ES256 (the header is never trusted);
+    known `kid`; signature; `iss` equals the key's caller; `aud` (exact string); `exp` and `iat` (not in the future);
+    lifetime ≤ 60 s; every claim present; ids are strings in a narrow alphabet.
+  - **Key rotation:** add the caller's new public key under a new `kid`, switch the caller to
+    the new private key, then remove the old public key. Key changes are reviewed config changes: whoever can
+    replace a public key can sign as anyone.
+  - ai-core no longer reads `authkeys` and never sees the `xauthtoken`. The user JWT is never
+    logged, given to the LLM or tools, or forwarded anywhere.
+  - Known risk, owned by the auth service: `xauthtoken`s carry no expiry and are removed by
+    manual cleanup (reportedly about every 15 days). Node's check is the gate.
+- **Identity model:** tenant = `siteid`. User = `im_archiveid` (archiveid), which is globally
+  unique. `agentid` is unique only within a site, so a user is never looked up by `agentid`
+  alone: always together with `siteid`, or through the archiveid. Streams tables use both ids.
+  `RequestContext` uses the same names: `site_id`, `archive_id`, `agent_id`.
+- **External clients (phase 2):** OAuth 2.1 access tokens issued by the auth service **for the edge**
+  (audience `mcp-edge`). Write tools require separate write scopes approved by the user.
+- **Edge → core (phase 2):** the edge never forwards the client's token (MCP specification). It
+  exchanges it (RFC 8693, client authentication with `private_key_jwt`) for a JWT:
+
+| Claim | Value |
+|---|---|
+| `iss` | The auth service |
+| `aud` | `ai-core-public` |
+| `sub`, `site_id`, `agent_id` | The user (`im_archiveid`), their site and `agentid` |
+| `scope` | Only scopes the user consented to |
+| `client_id` | The external AI client (e.g. `chatgpt`) |
+| `act` | `{"sub": "mcp-edge"}`: the edge acts on the user's behalf |
+| `iat`, `exp` | Lifetime ≤ 5 minutes |
+
+  ai-core validates signature, issuer, audience, algorithm, expiry, lifetime, user, site,
+  client and actor locally (public keys / JWKS). The auth service issues it only for a valid user
+  token issued for the edge. The edge never holds a key that can sign core tokens.
+
+## 6. MCP design
+
+- **Two FastMCP servers built from shared components** (`LocalProvider`s):
+  - `public` tools → on both servers; `internal_only` tools → internal server only.
+  - Internal server: in-process only (agent). Never mounted or served over HTTP.
+  - Later, not v1 (discussed 2026-11-26): internal agents in other projects may need these
+    tools. They would get a **separate** network-served MCP process (own port and firewall
+    rule, own OS user, own contract-tested tool list, own audience), authenticated with user
+    tokens from their own caller keys. Not a mount on the `:8000` app. The in-app agent stays
+    in-process. Open question before building it: do those agents always act for a logged-in
+    user, or also on their own (needs a separate service-identity design)?
+  - Public-tools server: `:8001 /mcp/public`, exchanged tokens only.
+- **Tool tiers** (folders): `atomic/` (one operation), `composed/` (fixed chain of steps),
+  `workflow/` (common multi-step intent). External clients mostly get composed/workflow tools.
+- **Deny-by-default tool policy** (`mcp/policy.py`): every tool must have a rule, or it
+  cannot run. Rules: available to external clients?, write?; phase 2 adds required scopes. Planned:
+  untrusted-content session flag (after a tool returns user content, writing elsewhere needs
+  confirmation), pending actions, tenant admin opt-in.
+- **Middleware pipeline** (`mcp/middleware.py`): error mapping (outermost) → logging → tool
+  policy → (planned: tenant policy, rate limits, audit) → tool.
+- **Public write tools are allowed, with conditions:** separate write scopes; tenant admin
+  opt-in (per tool); additive actions only (post, react, create; no edit/delete of existing
+  content); only to places the user can already post; stricter rate limits; visible
+  attribution ("posted by Priya via ChatGPT"); risky writes become **pending actions** the
+  user approves inside Streams.
+- **Tool outputs:** compact, citation-friendly (ids, channel, author, time, snippet, deep link),
+  user content marked as untrusted, size-capped. Tool descriptions are written as prompts.
+- **No** URL-fetching tools (one exception: the providers' hosted web search, opt-in per operation (`Operation(web_search=True)`, decided 2026-11-26)), **no** raw query tools, **no** auto-generation of tools from REST
+  routes (`FastMCP.from_fastapi`).
+- **Contract tests** fix the exact tool list of each server; exposing a tool publicly is
+  always a reviewed change.
+- Transport: Streamable HTTP (`transport="http"`, the default), `stateless_http=True`.
+  Not legacy SSE, not stdio.
+
+## 7. Network and firewall rules (shared network, no DMZ, no reverse proxy)
+
+- **Edge server:** inbound HTTPS from the internet only. Outbound only to ai-core `:8001`,
+  the auth service and DNS; everything else dropped (log drops and alert on them).
+- **ai-core:** `:8001` accepts the edge's address only; `:8000` accepts the Node backend's
+  addresses only. Nothing from the internet.
+- **Data servers:** accept ai-core servers (and workers) only.
+- Dedicated servers: never co-locate the edge with ai-core. Edge runs as its own
+  unprivileged user with no SSH keys, deploy credentials or config for other servers.
+- Firewall rules are kept in a reviewed file and tested after every change (from the edge,
+  the data ports and ai-core `:8000` must be unreachable).
+- Planned soon after v1: mutual TLS on every service-to-service connection (private CA),
+  systemd hardening on every unit.
+
+## 8. ai-core code structure
+
+```
+src/ai_core/
+├─ config.py, constants.py, context.py, errors.py, container.py
+├─ observability/   logging.py, tracing.py, metrics.py
+├─ datastores/      mysql.py, tenant_repository.py, redis.py, keys.py   (shared plumbing only)
+├─ llm/             types.py, catalog.py (models, prices), tools.py, gateway.py,
+│                   providers/{openai,anthropic}_provider.py (the only SDK imports)
+├─ billing/         service.py, repository.py, queries.py   (ai_billing_info, every model call)
+├─ auth/            user_tokens.py (user JWTs from trusted callers); phase 2: exchanged_tokens.py
+├─ tenancy/         settings.py, quotas.py, repository.py, queries.py
+├─ governance/      access.py, audit.py, approvals.py, repository.py, queries.py
+├─ ratelimit/       token_bucket.py, limits.py
+├─ features/        conversations/, search/, answers/, summaries/, documents/
+│                   (models.py, service.py, repository.py, queries.py, constants.py, backends/)
+├─ api/             app.py, dependencies.py, errors.py, routes/, schemas/
+├─ mcp/             servers.py, providers.py, auth.py, policy.py, middleware.py, inprocess.py,
+│                   public_view.py, errors.py, schemas.py, tools/{atomic,composed,workflow}/, prompts/
+├─ agent/           orchestrator.py, intent.py, mcp_client.py, prompts.py
+├─ workers/         indexing.py, outbox.py, attachments.py, cleanup.py, document_parsing.py
+└─ entrypoints/     api.py (:8000); phase 2: public_tools.py (:8001)
+tests/              unit/, integration/, isolation/, contracts/, security/
+```
+
+- **Datastores:** `datastores/` knows how to connect to each data store (MySQL, Redis,
+  OpenSearch) and how to enforce tenant scoping, and nothing about any table, index or
+  feature: only shared plumbing (pools, clients, tenant-scoped base repository, query builder
+  with the site filter, Redis keys). Queries live with the area owning the data: `queries.py` holds SQL constants,
+  `repository.py` runs them through the tenant-scoped base. Feature-only constants go in the
+  feature's `constants.py`; only values shared across areas go in the top-level `constants.py`.
+- **Prompts** live with the feature that uses them (`features/summaries/prompts.py`). MCP
+  prompts (templates offered to clients) live in `mcp/prompts/`.
+
+## 9. Dependency rules (enforced by Tach and ruff)
+
+Tiers, each importing only from tiers below: entrypoints → transports and consumers (`api`,
+`mcp`, `agent`, `workers`) → `features` → platform (`auth`, `tenancy`, `governance`,
+`ratelimit`, `datastores`, `llm`, `observability`, `config`, `context`, `errors`).
+
+- `api` and `mcp` never import each other. `api` reaches tools only through `agent`.
+- `agent` reaches features only through the internal MCP server (in-process).
+- `features` and the platform tier never import FastAPI, FastMCP or Starlette.
+- Authorization lives in the feature service layer, shared by REST and MCP, never in routes or tools.
+- A feature uses another feature only through its `service.py` / `models.py`.
+
+## 10. Multi-tenancy and data access
+
+- Every feature method takes `RequestContext` first.
+- MySQL: shared schema; most tables carry the site id, some are scoped only through a join.
+  Every query is a `Query` constant declaring its scope (site, user, or a reviewed unscoped
+  exception) and runs through the tenant-scoped base repository, which binds `:site_id`,
+  `:archive_id` and `:agent_id` from RequestContext and refuses them from anywhere else; a
+  query that does not use its scope's id fails at startup. The client follows the existing
+  Streams projects (same settings and defaults; reads on replicas, writes on primaries, each
+  host tried up to 3 times; every attempt logged at INFO), except: a write is never retried once
+  it may have reached the server; failures raise instead of returning empty results; query
+  values, results and MySQL error text are never logged.
+- OpenSearch: shared index routed by tenant, mandatory tenant filter in the query builder
+  (large tenants may later move to dedicated indexes via the index resolver).
+- Redis: every key built by `datastores/keys.py` with a tenant prefix.
+- LLM batching never mixes tenants. Caches are keyed per user for user-specific results.
+- Channel and file permissions are checked on every call; search results are filtered
+  before they reach answers or summaries.
+- Rate limits and LLM spending limits per user, tenant and external client.
+- Tenant admins control AI settings: AI on/off, allowed external clients, excluded channels,
+  external write tools opt-in.
+- Cross-tenant isolation tests seed two tenants with similar data and call every tool and
+  endpoint as one tenant, asserting nothing from the other appears.
+
+## 11. In-app agent security
+
+The agent's main risk is manipulation (prompt injection via content written by others), not
+network exposure. Controls:
+
+- It can never do more than the user: every tool runs with the user's RequestContext.
+- Internal-only tools are not privileged tools: no admin, cross-tenant or beyond-user rights.
+- No exfiltration channels (no URL fetch, no sending data outside Streams), except the
+  providers' hosted web search where an operation opts in: the model writes the search queries,
+  so text from the conversation can reach the search engine. Enable it only for operations that
+  need it; every search is logged (count) and billed.
+- Writes need user confirmation (pending actions); tool output marked untrusted.
+- Iteration cap and time limit per turn.
+- The Streams apps block remote images and unknown links in AI output.
+
+## 12. Errors
+
+All errors derive from `AICoreError` with `code`, `retryable`, `hint`. Features raise them;
+`api/errors.py` maps them to HTTP, `mcp/middleware.py` to structured tool errors. Unexpected
+exceptions are masked (`mask_error_details=True`).
+
+## 13. v1 security checklist
+
+- [ ] Tenant isolation in shared data-access code + automated cross-tenant tests
+- [ ] Channel/file permission checks on every call; search filtered before answers/summaries
+- [x] Strict validation of Node-signed user JWTs on the api port; tokens never logged or forwarded
+- [ ] One-time `jti` (replay protection), once Redis is in place
+- [ ] Node: private key only in a file readable by Node's OS user; key-rotation runbook
+- [ ] Host firewalls as in §7; :8001 and the edge closed until phase 2
+- [ ] Phase 2: strict exchanged-token validation on :8001; scoped DB user for public tools
+- [ ] Separate OS users and config files for the two ai-core processes
+- [ ] Rate limits and LLM spending limits per user, tenant, external client; kill switches
+      (disable public MCP / a tenant / an external client instantly, without a deployment)
+- [ ] Audit trail of every tool call (user, tenant, client, tool, outcome, trace id)
+- [ ] Untrusted-content marking; remote images/unknown links blocked in AI output
+- [x] No API docs, debug or skeleton endpoints in production
+- [ ] Pinned, hash-checked dependencies; vulnerability alerts; emergency patch procedure
+- [ ] Document parsing sandboxed
+- [ ] Penetration test before public beta, including agent manipulation attempts
+
+## 14. Decision log
+
+| Decision | Why |
+|---|---|
+| FastAPI for REST, FastMCP 4.2.x (`~=4.2.6`) for MCP | FastMCP 4 is built on MCP Python SDK v2; pinned to a minor series to avoid surprise upgrades (moved 4.1 -> 4.2 on 2026-11-26, full suite passing). Dependencies use the newest versions that support Python 3.11 |
+| Python ≥ 3.11 | Some target OSes max out at 3.11 (no 3.12+ syntax) |
+| No LangChain/LangGraph in v1; our own thin LLM layer on the official `openai` and `anthropic` SDKs (confirmed 2026-11-26 when adding multi-provider support) | Two providers need ~500 lines of adapters; billing, prompt-injection controls and logging rules need full control of what is sent and counted; re-evaluated 2026-11-27: LangChain 1.5 / langchain-core 1.8 now install with our stack (MCP SDK 2.3, FastMCP 4.2) and normalise token usage like we do, but give no prices, no web-search counts, and no per-model handling of reasoning "none"; billing and those rules stay ours either way. `langchain-text-splitters` (standalone) may be used for document chunking. Revisit LangGraph for durable, approval-driven workflows |
+| LLM gateway: features call `LLMGateway` with a named `Operation` (a name only). Everything about how an operation calls a model is in the committed `llm/operations.toml` (2026-11-27): `[defaults]` (one place for the default model, the planned single-model setup) plus `[operations.<name>]` with only the differences; every operation must have an entry (checked at startup). `AI_CORE_LLM__FORCE_MODEL` (env) is the only outside override: the model for every operation, for outages | No feature imports an SDK; every call is billed in one place; model choices are versioned and reviewed (they change cost and behaviour) and visible in one file |
+| Billing: one `ai_billing_info` row per model call, priced from `llm/catalog.py` (Decimal), cache reads/writes priced separately, cut-off streams billed, failed inserts logged in full, never failing the request | Same table and semantics as the existing projects, correct for both providers |
+| Conversation history is ours (no OpenAI Conversations / `previous_response_id`, `store=False`) | History can move between providers; chat content does not stay with a provider |
+| Hosted web search (OpenAI `web_search`, Anthropic `web_search_2026...`) allowed, opt-in per operation, billed $10 per 1,000 searches (2026-11-26, as in the existing projects) | Needed for general questions and replies; the outbound channel is limited to the provider's search and to operations that enable it |
+| Reasoning effort is generic (`none`, `minimal`, `low` ... `max`); each model maps it to what it accepts (`llm/catalog.py`), `none` = as little reasoning as the model allows | Features do not need to know each model's levels; switching models never breaks a request |
+| Edge proxy + token exchange | Internet-facing component holds no credentials; matches MCP spec (no token passthrough) |
+| Public tools on a separate process/port | Firewall alone keeps the edge off REST; separate OS user + narrower credentials |
+| Internal MCP in-process | No network surface for internal tools; no extra hops for the agent |
+| Node backend as the apps' only path | Core never internet-reachable; Node is the backend-for-frontend |
+| Two repositories (ai-core, mcp-edge) | Separate access, CI secrets and deploy credentials for the internet-facing edge |
+| Names: `ai-core` / `mcp-edge` | Core = protected centre with all logic; edge = exposed outer layer |
+| src layout, package `ai_core` | Tests run against the installed package; unique namespace |
+| Stateless Streamable HTTP | Horizontal scaling without sticky sessions |
+| Tach for boundaries | Declares each module's dependencies and public interfaces |
+| No Docker/Kubernetes | Company uses manual deployments |
+| External MCP (edge, :8001, OAuth 2.1, token exchange) deferred to phase 2 (2026-11-26); its ai-core code removed until then | The auth service needs an OAuth 2.1 server first; v1 app features must not wait on it. Dead code is extra surface and slows every change |
+| v1 user auth = JWT signed by the Node backend (ES256, ≤60 s), verified by ai-core with Node's public key (2026-11-26; replaces the earlier plan to validate `xauthtoken` against `authkeys`). Generalised the same day to "user tokens from trusted callers": keys bound to a caller name, so other services can be added as callers | Node already checks the Streams session; ai-core needs no access to `authkeys` and never holds a reusable, non-expiring user credential. Asymmetric keys: a compromised ai-core cannot mint tokens. The signature also authenticates Node, replacing the `X-Service-Token`. The internal MCP needs no token: it runs in-process with the verified context |
+| Tenant = `siteid`, user = `im_archiveid`; named `site_id`, `archive_id`, `agent_id` in code and tokens | archiveid is globally unique; `agentid` is unique only within a site; same names as the other Streams services |
+
+## 15. Dependencies on other teams
+
+- **Auth team:** v1: nothing new (Node keeps checking `xauthtoken`).
+  Phase 2: OAuth 2.1 server for external clients (per-client consent, separate write scopes),
+  token exchange issuing the JWT in §5, JWKS, refresh token rotation, connected-apps view and
+  revocation (users and tenant admins).
+- **Node backend team:** after its usual session check, sign a fresh user JWT per request
+  (claims in §5, the `jose` package) and send it as a bearer token; generate and guard the
+  ES256 key pair and give us the public key (step by step: `docs/USER_TOKENS.md` in
+  ai-core); stream responses straight through; surface pending actions.
+- **Infrastructure:** firewall rules, ai-core's own DB user, separate OS users; phase 2:
+  edge server and the public-tools DB user.
+- **Product:** final public tool list, especially write tools and which need approval.

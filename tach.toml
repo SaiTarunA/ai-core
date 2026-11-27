@@ -1,0 +1,100 @@
+# Module boundaries for ai_core. `uv run tach check` enforces them in CI.
+# Tiers, top to bottom: entrypoints -> transports (api, mcp, agent, workers) -> features -> platform.
+source_roots = ["src"]
+exclude = ["**/tests", "**/__pycache__"]
+
+# --- Platform ---------------------------------------------------------------------------
+[[modules]]
+path = "ai_core.errors"
+depends_on = []
+
+[[modules]]
+path = "ai_core.config"
+depends_on = []
+
+[[modules]]
+path = "ai_core.context"
+depends_on = ["ai_core.errors"]
+
+[[modules]]
+path = "ai_core.observability"
+depends_on = ["ai_core.config", "ai_core.context"]
+
+[[modules]]
+path = "ai_core.datastores"
+depends_on = ["ai_core.config", "ai_core.context", "ai_core.errors", "ai_core.observability"]
+
+[[modules]]
+# Opens the process's shared resources. Used by transports and entrypoints, never by features
+# (features get their resources passed in).
+path = "ai_core.container"
+depends_on = ["ai_core.config", "ai_core.datastores", "ai_core.llm", "ai_core.billing"]
+
+[[modules]]
+path = "ai_core.llm"
+depends_on = ["ai_core.config", "ai_core.context", "ai_core.errors", "ai_core.observability"]
+
+[[modules]]
+path = "ai_core.auth"
+depends_on = ["ai_core.config", "ai_core.context", "ai_core.errors", "ai_core.observability"]
+
+[[modules]]
+# Records the cost of every model call (ai_billing_info). Used by the LLM gateway via the container.
+path = "ai_core.billing"
+depends_on = ["ai_core.config", "ai_core.context", "ai_core.errors", "ai_core.observability", "ai_core.datastores", "ai_core.llm"]
+
+[[modules]]
+path = "ai_core.tenancy"
+depends_on = ["ai_core.config", "ai_core.context", "ai_core.errors", "ai_core.observability", "ai_core.datastores"]
+
+[[modules]]
+path = "ai_core.governance"
+depends_on = ["ai_core.config", "ai_core.context", "ai_core.errors", "ai_core.observability", "ai_core.datastores"]
+
+[[modules]]
+path = "ai_core.ratelimit"
+depends_on = ["ai_core.config", "ai_core.context", "ai_core.errors", "ai_core.observability", "ai_core.datastores"]
+
+# --- Business logic ---------------------------------------------------------------------
+[[modules]]
+path = "ai_core.features"
+depends_on = [
+    "ai_core.config", "ai_core.context", "ai_core.errors", "ai_core.observability",
+    "ai_core.datastores", "ai_core.llm", "ai_core.tenancy", "ai_core.governance",
+]
+
+# --- Transports and consumers -------------------------------------------------------------
+[[modules]]
+# REST never imports mcp; it reaches tools only through the agent.
+path = "ai_core.api"
+depends_on = [
+    "ai_core.config", "ai_core.container", "ai_core.context", "ai_core.errors", "ai_core.observability",
+    "ai_core.auth", "ai_core.tenancy", "ai_core.governance", "ai_core.ratelimit",
+    "ai_core.features", "ai_core.agent",
+]
+
+[[modules]]
+path = "ai_core.mcp"
+depends_on = [
+    "ai_core.config", "ai_core.container", "ai_core.context", "ai_core.errors", "ai_core.observability",
+    "ai_core.auth", "ai_core.tenancy", "ai_core.governance", "ai_core.ratelimit",
+    "ai_core.features",
+]
+
+[[modules]]
+# The agent reaches features only through the internal MCP server (in-process).
+path = "ai_core.agent"
+depends_on = ["ai_core.config", "ai_core.context", "ai_core.errors", "ai_core.observability", "ai_core.llm", "ai_core.mcp"]
+
+[[modules]]
+path = "ai_core.workers"
+depends_on = ["ai_core.config", "ai_core.container", "ai_core.context", "ai_core.errors", "ai_core.observability", "ai_core.datastores", "ai_core.features"]
+
+# --- Entrypoints --------------------------------------------------------------------------
+[[modules]]
+path = "ai_core.entrypoints"
+depends_on = [
+    "ai_core.config", "ai_core.container", "ai_core.context", "ai_core.errors", "ai_core.observability",
+    "ai_core.datastores", "ai_core.llm", "ai_core.auth", "ai_core.tenancy", "ai_core.governance",
+    "ai_core.ratelimit", "ai_core.features", "ai_core.api", "ai_core.mcp", "ai_core.agent", "ai_core.workers",
+]

@@ -1,0 +1,267 @@
+"""The single entry point every feature uses to call a model.
+
+A feature names an `Operation` ("chat_summary") and calls `gateway.generate(ctx, operation, ...)`
+or `gateway.stream(...)`. How the operation calls a model (model, limits, effort, web search) is
+defined only in `llm/operations.toml`: `[defaults]` plus the operation's own entry, with
+`AI_CORE_LLM__FORCE_MODEL` as an emergency switch for the model (see llm/choices.py). The gateway
+calls the provider and records usage for EVERY call, including a stream cut off before it
+finished. Features never import a provider SDK or `llm/providers/`.
+
+Never logged: prompts, messages, outputs, tool arguments. Logged: operation, model, tokens,
+stop reason, duration.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import time
+from collections.abc import AsyncIterator, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any, Protocol
+
+from ai_core.config import LLMSettings
+from ai_core.context import RequestContext
+from ai_core.errors import InputSizeError, LLMError
+from ai_core.llm.catalog import ModelSpec, ReasoningPlan, get_model
+from ai_core.llm.choices import ModelChoices
+from ai_core.llm.providers.base import LLMProvider, ProviderRequest
+from ai_core.llm.tools import ToolSpec
+from ai_core.llm.types import LLMResponse, Message, StreamCompleted, StreamEvent, ToolChoice, Usage
+
+log = logging.getLogger("ai_core.llm")
+
+# Below this, there is too little text to work with (DEFAULT_OPENAI_MIN_OUTPUT_TOKENS before).
+MIN_INPUT_TOKENS = 30
+_OPERATION_NAME = re.compile(r"^[a-z][a-z0-9_]{0,29}$")  # ai_billing_info.ai_operation_type is 30 chars
+
+
+# Every Operation created so far (features create theirs when imported, before startup checks).
+DECLARED_OPERATIONS: set[str] = set()
+
+
+@dataclass(frozen=True, slots=True)
+class Operation:
+    """One kind of model call a feature makes. Only a name: how it calls a model is defined in
+    llm/operations.toml. The name is also recorded on every billing row."""
+
+    name: str
+
+    def __post_init__(self) -> None:
+        if not _OPERATION_NAME.match(self.name):
+            raise ValueError(f"Operation name {self.name!r}: lowercase, digits, _; at most 30 chars.")
+        DECLARED_OPERATIONS.add(self.name)
+
+
+class UsageRecorder(Protocol):
+    async def record(
+        self, ctx: RequestContext, *, operation: str, model: ModelSpec, usage: Usage, complete: bool
+    ) -> None: ...
+
+
+@dataclass(frozen=True, slots=True)
+class _Resolved:
+    model: ModelSpec
+    max_output_tokens: int
+    temperature: float | None
+    reasoning: ReasoningPlan
+    web_search: bool
+    parallel_tool_calls: bool
+
+
+class LLMGateway:
+    def __init__(
+        self,
+        providers: Mapping[str, LLMProvider],
+        recorder: UsageRecorder,
+        settings: LLMSettings,
+        choices: ModelChoices,
+        *,
+        require_providers: bool = True,
+    ) -> None:
+        """`require_providers`: fail at startup when a configured model's provider has no API key
+        (outside local; locally it is only logged, so the app runs without keys)."""
+        self._providers = dict(providers)
+        self._recorder = recorder
+        self._settings = settings
+        self._choices = choices
+        self._check_settings(require_providers)
+
+    async def generate(
+        self,
+        ctx: RequestContext,
+        operation: Operation,
+        messages: Sequence[Message],
+        *,
+        system: str = "",
+        tools: Sequence[ToolSpec] = (),  # type: ignore[type-arg]
+        tool_choice: ToolChoice = "auto",
+    ) -> LLMResponse:
+        request = self._request(operation, messages, system, tools, tool_choice)
+        provider = self._provider(request.model)
+        started = time.perf_counter()
+        response = await provider.generate(request)
+        self._log(operation, request.model, response.usage, response.stop_reason, started)
+        await self._record(ctx, operation, request.model, response.usage, complete=True)
+        return response
+
+    async def stream(
+        self,
+        ctx: RequestContext,
+        operation: Operation,
+        messages: Sequence[Message],
+        *,
+        system: str = "",
+        tools: Sequence[ToolSpec] = (),  # type: ignore[type-arg]
+        tool_choice: ToolChoice = "auto",
+    ) -> AsyncIterator[StreamEvent]:
+        """Text deltas, then a StreamCompleted. Usage is recorded even if the caller stops early."""
+        request = self._request(operation, messages, system, tools, tool_choice)
+        provider = self._provider(request.model)
+        started = time.perf_counter()
+        latest = Usage()
+        complete = False
+
+        def sink(usage: Usage) -> None:
+            nonlocal latest
+            latest = usage
+
+        try:
+            async for event in provider.stream(request, sink):
+                if isinstance(event, StreamCompleted):
+                    complete = True
+                    self._log(
+                        operation, request.model, event.response.usage, event.response.stop_reason, started
+                    )
+                yield event
+        finally:
+            if not latest.is_empty:
+                await self._record(ctx, operation, request.model, latest, complete=complete)
+
+    async def check_input_size(self, operation: Operation, content: Any) -> int:
+        """The existing projects' check before a model call, for any provider: counts the tokens of
+        `content` (serialised as JSON, as before) for the operation's model, and rejects too little
+        ("Insufficient Text found") or more than the model accepts ("Too much Text found") with a
+        422. Returns the count."""
+        model = self._resolve(operation).model
+        # As before: the content serialised as JSON. ensure_ascii=False counts non-English text as
+        # written; escaped (backslash-u) sequences would inflate its count several times.
+        text = json.dumps(content, indent=4, ensure_ascii=False, default=str)
+        tokens = await self._provider(model).count_tokens(model, text)
+        log.info(
+            "input size",
+            extra={"fields": {"operation": operation.name, "model": model.key, "tokens": tokens}},
+        )
+        if tokens < MIN_INPUT_TOKENS:
+            raise InputSizeError("Insufficient Text found")
+        if tokens > model.max_input_tokens:
+            raise InputSizeError("Too much Text found")
+        return tokens
+
+    async def close(self) -> None:
+        for provider in self._providers.values():
+            await provider.close()
+
+    def _request(
+        self,
+        operation: Operation,
+        messages: Sequence[Message],
+        system: str,
+        tools: Sequence[ToolSpec],  # type: ignore[type-arg]
+        tool_choice: ToolChoice,
+    ) -> ProviderRequest:
+        resolved = self._resolve(operation)
+        return ProviderRequest(
+            model=resolved.model,
+            system=system,
+            messages=messages,
+            tools=tools,
+            tool_choice=tool_choice,
+            parallel_tool_calls=resolved.parallel_tool_calls,
+            max_output_tokens=min(resolved.max_output_tokens, resolved.model.max_output_tokens),
+            temperature=resolved.temperature,
+            reasoning=resolved.reasoning,
+            web_search=resolved.web_search,
+        )
+
+    def _resolve(self, operation: Operation) -> _Resolved:
+        entry = self._choices.operations.get(operation.name)
+        if entry is None:
+            log.error("operation not in operations.toml", extra={"fields": {"operation": operation.name}})
+            raise LLMError()
+        defaults = self._choices.defaults
+        model = get_model(self._settings.force_model or entry.model or defaults.model)
+
+        def pick(name: str) -> object:
+            value = getattr(entry, name)
+            return value if value is not None else getattr(defaults, name)
+
+        web_search = bool(pick("web_search"))
+        if web_search and model.web_search_tool is None:
+            log.error("model has no web search", extra={"fields": {"model": model.key}})
+            raise LLMError()
+        effort = pick("effort")
+        return _Resolved(
+            model=model,
+            max_output_tokens=int(pick("max_output_tokens")),  # type: ignore[call-overload]
+            temperature=pick("temperature"),  # type: ignore[arg-type]
+            reasoning=model.reasoning_for(effort if isinstance(effort, str) else None),
+            web_search=web_search,
+            parallel_tool_calls=bool(pick("parallel_tool_calls")),
+        )
+
+    def _provider(self, model: ModelSpec) -> LLMProvider:
+        provider = self._providers.get(model.provider)
+        if provider is None:
+            log.error("llm provider not configured", extra={"fields": {"provider": model.provider}})
+            raise LLMError()
+        return provider
+
+    def _check_settings(self, require_providers: bool) -> None:
+        """At startup: every operation the code declares has an entry in operations.toml, entry
+        names are valid, every model named exists, and (outside local) its provider has a key."""
+        missing = sorted(DECLARED_OPERATIONS - self._choices.operations.keys())
+        if missing:
+            raise ValueError(f"operations.toml has no entry for: {missing}")
+        for name in self._choices.operations:
+            if not _OPERATION_NAME.match(name):
+                raise ValueError(f"operations.toml: invalid operation name {name!r}")
+        keys = [self._settings.force_model, self._choices.defaults.model]
+        keys += [choice.model for choice in self._choices.operations.values()]
+        for key in filter(None, keys):
+            model = get_model(key)
+            if model.provider not in self._providers:
+                if require_providers:
+                    raise ValueError(f"Model {key!r} needs the {model.provider} API key (AI_CORE_LLM__...).")
+                log.warning("llm provider not configured", extra={"fields": {"model": key}})
+
+    async def _record(
+        self, ctx: RequestContext, operation: Operation, model: ModelSpec, usage: Usage, *, complete: bool
+    ) -> None:
+        try:
+            await self._recorder.record(
+                ctx, operation=operation.name, model=model, usage=usage, complete=complete
+            )
+        except Exception:  # billing must never fail the user's request; the recorder logs details
+            log.exception("llm usage not recorded", extra={"fields": {"operation": operation.name}})
+
+    @staticmethod
+    def _log(operation: Operation, model: ModelSpec, usage: Usage, stop_reason: str, started: float) -> None:
+        log.info(
+            "llm call",
+            extra={
+                "fields": {
+                    "operation": operation.name,
+                    "provider": model.provider,
+                    "model": model.key,
+                    "input_tokens": usage.input_tokens,
+                    "cached_input_tokens": usage.cached_input_tokens,
+                    "cache_write_tokens": usage.cache_write_tokens,
+                    "output_tokens": usage.output_tokens,
+                    "web_searches": usage.web_searches,
+                    "stop_reason": stop_reason,
+                    "duration_ms": round((time.perf_counter() - started) * 1000, 1),
+                }
+            },
+        )
