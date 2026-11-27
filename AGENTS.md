@@ -126,7 +126,8 @@ to read your own write. Repositories get the `MySQL` instance passed in (from
 ## Current state
 
 Working and tested: per-process settings (common + own env file), RequestContext, errors,
-JSON logging, user JWT verification (ES256, keys bound to a caller name, pinned claims,
+logging (text lines with the request's ids; a file in `AI_CORE_LOG_DIR` on servers, rotated by
+logrotate: `docs/DEPLOYMENT.md`), user JWT verification (ES256, keys bound to a caller name, pinned claims,
 rotation by `kid`, every rejection case tested; `scripts/dev_user_token.py` for local use),
 the internal MCP server, in-process agent tool access bound to the user (client
 `in-app-agent`), one caller context per tool call (bound to its logs), deny-by-default tool

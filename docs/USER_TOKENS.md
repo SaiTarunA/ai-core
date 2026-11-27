@@ -31,7 +31,7 @@ private key, so only Node can create a token ai-core accepts. ai-core never sees
 
 ## 2. One-time setup: the key pair
 
-Generate an EC P-256 key pair (algorithm ES256). Do this once per environment (dev, staging,
+Generate an EC P-256 key pair (algorithm ES256). Do this once per environment (dev, beta, staging,
 production), each with its own pair:
 
 ```bash
@@ -200,5 +200,5 @@ All ai-core errors use the same shape: `{"error": {"code", "message", "retryable
   - [ ] Ids come from the verified session only; lookup fails closed.
   - [ ] Token only in the `Authorization` header; never logged.
   - [ ] `/v1/auth/me` returns the right user for users on two different sites.
-  - [ ] A token from the dev key is rejected by staging/production.
+  - [ ] A token from the dev key is rejected by beta/staging/production.
   - [ ] NTP running on your servers.

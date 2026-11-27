@@ -1,0 +1,85 @@
+# ai-core api process: REST API for the Node backend, in-app agent, internal MCP (in-process).
+# Installed as /etc/systemd/system/ai-core-api.service. See docs/DEPLOYMENT.md.
+#
+# Runs as the unprivileged user ai-core, in a sandbox: it can read its code (/opt/ai-core) and
+# config (/etc/ai-core), write only its logs and cache, and has no capabilities. Per-server
+# values (address, workers, hosts, keys) are in /etc/ai-core, never here.
+#
+# Older systemd versions (Oracle Linux 8: 239) skip the few settings they do not know, with a
+# warning in the journal; everything else still applies.
+
+[Unit]
+Description=ai-core API
+Documentation=file:///opt/ai-core/docs/DEPLOYMENT.md
+After=network-online.target
+Wants=network-online.target
+# Do not restart forever on a broken configuration: at most 5 starts in 2 minutes.
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=ai-core
+Group=ai-core
+WorkingDirectory=/opt/ai-core
+
+Environment=AI_CORE_CONFIG_DIR=/etc/ai-core
+# The log folder: created and made writable below (LogsDirectory). Set here, next to it, so the
+# two cannot disagree; it overrides any AI_CORE_LOG_DIR in /etc/ai-core.
+Environment=AI_CORE_LOG_DIR=/var/log/ai-core
+Environment=TIKTOKEN_CACHE_DIR=/var/cache/ai-core/tiktoken
+Environment=PYTHONUNBUFFERED=1
+# The code is read-only to the service; bytecode is compiled at deploy time.
+Environment=PYTHONDONTWRITEBYTECODE=1
+
+ExecStart=/opt/ai-core/.venv/bin/gunicorn --config /opt/ai-core/deploy/gunicorn.conf.py
+# The master gets SIGTERM and stops workers gracefully (graceful_timeout 60 s); anything left
+# after TimeoutStopSec is killed.
+KillMode=mixed
+TimeoutStartSec=180
+TimeoutStopSec=90
+Restart=on-failure
+RestartSec=5
+
+# Files it creates (the log file) are not readable by other users.
+UMask=0027
+LimitNOFILE=65536
+# Set to about twice the normal use once known (e.g. 2G); the service is killed above it.
+# MemoryMax=2G
+
+# Writable, both created by systemd and owned by ai-core: the logs (/var/log/ai-core; rotated by
+# ai-core-logrotate, deploy/logrotate.conf) and the tokenizer cache (/var/cache/ai-core).
+LogsDirectory=ai-core
+LogsDirectoryMode=0750
+CacheDirectory=ai-core
+CacheDirectoryMode=0750
+
+# --- Sandbox ----------------------------------------------------------------------------------
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

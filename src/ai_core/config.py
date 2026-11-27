@@ -28,7 +28,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-Environment = Literal["local", "dev", "staging", "production"]
+Environment = Literal["local", "dev", "beta", "staging", "production"]
 
 COMMON_ENV_FILE = ".env"
 API_ENV_FILE = ".env.api"
@@ -52,8 +52,9 @@ class CommonSettings(BaseSettings):
     )
 
     environment: Environment = "local"
-    service_name: str = "ai-core"
     log_level: str = "INFO"
+    # Folder for the log file. Unset: log to the console. Servers: set by the systemd unit.
+    log_dir: Path | None = None
 
 
 class UserTokenKey(BaseModel):
@@ -117,10 +118,21 @@ class LLMSettings(BaseModel):
 _RESERVED_ISSUERS = frozenset({"in-app-agent"})
 
 
+# An IPv4 address or a bracketed IPv6 address, then the port: never a host name.
+_BIND = r"^(\d{1,3}(\.\d{1,3}){3}|\[[0-9A-Fa-f:]+\]):\d{1,5}$"
+
+
 class ApiSettings(CommonSettings):
     """The api process (:8000): REST API for trusted callers (v1: the Node backend), in-app agent."""
 
     enable_api_docs: bool = False  # never enable outside local development
+
+    # Server (read by deploy/gunicorn.conf.py). bind: the server's private IP and port; only the
+    # Node servers may reach it (host firewall). Never a public address.
+    bind: str = Field(default="127.0.0.1:8000", pattern=_BIND)
+    # Worker processes. Each one handles many requests at once (async) and has its own MySQL
+    # pools, so more workers mean more database connections (docs/DEPLOYMENT.md).
+    workers: int = Field(default=2, ge=1, le=16)
 
     # User tokens (ES256, ARCHITECTURE §5): short-lived JWTs that a trusted caller (v1: the Node
     # backend) signs for the user it acts for. Public keys only: each private key exists only in

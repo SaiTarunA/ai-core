@@ -1,0 +1,3 @@
+# Files used on Linux servers keep LF line endings, whatever the checkout platform.
+*.sh text eol=lf
+deploy/** text eol=lf

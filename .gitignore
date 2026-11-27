@@ -16,3 +16,6 @@ wheels/
 .pytest_cache/
 .ruff_cache/
 .local/
+
+# uv-managed Python on servers (deploy/deploy.sh)
+.python/

@@ -1,0 +1,13 @@
+# Runs ai-core-logrotate.service at the start of every hour: the size check (30 MB) happens
+# hourly, and the 00:00 run does the daily rotation.
+
+[Unit]
+Description=Rotate ai-core logs every hour
+
+[Timer]
+OnCalendar=hourly
+AccuracySec=1s
+Persistent=true
+
+[Install]
+WantedBy=timers.target
