@@ -7,7 +7,7 @@
     uv run python scripts/dev_user_token.py mint --site-id 1 --archive-id 1001 --agent-id alice
         Prints a token valid for 60 seconds. Example:
         curl -H "Authorization: Bearer $(uv run python scripts/dev_user_token.py mint ...)" \\
-             http://localhost:8000/v1/agent/whoami
+             http://localhost:8000/v1/auth/me
 """
 
 from __future__ import annotations

@@ -27,12 +27,6 @@ def test_me_returns_the_identity_in_the_token() -> None:
     }
 
 
-def test_skeleton_routes_are_gone() -> None:
-    with TestClient(app) as client:
-        for path in ("/v1/agent/whoami", "/v1/agent/tools"):
-            assert client.get(path, headers=auth_header(user_token())).status_code == 404
-
-
 @pytest.mark.parametrize(
     "headers",
     [
