@@ -1,7 +1,7 @@
 """Google Drive files in chats: a file's summary, and the parts of it that match a question.
 
 Every request is checked, in this order, before any data is read:
-1. the caller is a member of the chat (Streams);
+1. the caller is a member of the chat (Streams): DISABLED for now, see the TODO in `_open`;
 2. the caller's own Google account can open the file now (Drive, with their stored connection).
 Summaries and indexes are kept once per site and file and shared by every chat it is shared in, so
 these checks, not the cache, decide who sees them.
@@ -32,7 +32,6 @@ from ai_core.errors import (
     AICoreError,
     ConnectionRequiredError,
     FileTooLargeError,
-    NotFoundError,
     ProcessingTimeoutError,
     UnreadableDocumentError,
     UnsupportedFileTypeError,
@@ -121,8 +120,11 @@ class DriveService:
 
     async def _open(self, ctx: RequestContext, chat_id: int, file_id: str) -> tuple[DriveFile, str]:
         """The checks every request passes before anything is read (see the module docstring)."""
-        if not await self._repository.is_chat_member(ctx, chat_id):
-            raise NotFoundError("The chat was not found.")  # not saying whether it exists
+        # TODO(later): check the caller is a member of the chat, before anything else:
+        #     if not await self._repository.is_chat_member(ctx, chat_id):
+        #         raise NotFoundError("The chat was not found.")  # not saying whether it exists
+        # Disabled until the Streams chat-membership table is confirmed (queries.IS_CHAT_MEMBER).
+        # Until then only Drive decides access: the caller's own Google account must open the file.
         token = await self._credentials.access_token(ctx)
         try:
             file = await self._google.get_file(token, file_id)

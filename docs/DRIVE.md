@@ -51,7 +51,7 @@ placeholder `ai_google_drive_connections`). ai-core needs, per user:
 
 ```
 caller ─(user JWT)─► ai-core   POST /v1/drive-files/summary  or  /search
-   1. the caller is a member of the chat (streammembersinfo)        else 404, nothing read
+   1. the caller is a member of the chat (DISABLED for now: TODO)   else 404, nothing read
    2. the caller's Drive connection → access token                  else 403 connection_required
    3. Drive files.get with it: the user can open the file, and      else 404
       which content it holds (md5Checksum, or version for Google Docs/Sheets/Slides)
