@@ -142,7 +142,7 @@ class RecordingBilling:
 def make_gateway(
     *operations: str,
     provider: FakeLLMProvider | None = None,
-    model: str = "gpt-6-sol",
+    model: str = "gpt-6-luna",
     max_output_tokens: int = 1000,
     embedding_operations: Sequence[str] = (),
     embedding_model: str = "text-embedding-3-small",

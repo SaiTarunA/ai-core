@@ -16,10 +16,10 @@ from ai_core.config import get_api_settings
 from ai_core.container import close_resources, open_resources
 from ai_core.features.documents.service import DocumentService
 from ai_core.features.documents.store import ChunkStore
-from ai_core.observability.logging import configure_logging
+from ai_core.observability.logging import configure_logging, shutdown_logging
 
 settings = get_api_settings()
-configure_logging(settings.log_level)
+configure_logging(settings.log_level, settings.log_dir)
 log = logging.getLogger("ai_core.api")
 
 
@@ -36,6 +36,7 @@ async def lifespan(app: Any) -> AsyncGenerator[None, None]:
     finally:
         await close_resources()
         log.info("api process stopped")
+        shutdown_logging()  # write out queued lines before the process exits
 
 
 app = create_api_app(lifespan=lifespan, enable_docs=settings.enable_api_docs)

@@ -1,4 +1,4 @@
-"""Document chunks in OpenSearch: one index for every site's documents (datastores.opensearch adds
+"""Document chunks in OpenSearch: one index for every site's documents (datastores.tenant_index adds
 the site to every document and query), each chunk stored with its vector under its document and
 revision. Search is hybrid: BM25 on the chunk's text and context, kNN on its vector, combined by a
 search pipeline that normalises both scores (see constants: NORMALIZATION, VECTOR_WEIGHT).
@@ -14,7 +14,8 @@ from datetime import UTC, datetime
 from typing import Any
 
 from ai_core.context import RequestContext
-from ai_core.datastores.opensearch import HybridQuery, OpenSearch
+from ai_core.datastores.opensearch import OpenSearch
+from ai_core.datastores.tenant_index import HybridQuery, TenantIndex
 from ai_core.features.documents.constants import (
     CANDIDATES,
     COMPRESSION_LEVEL,
@@ -40,12 +41,11 @@ class IndexMismatchError(RuntimeError):
     """The index was built for another embedding model or mapping: refuse to start."""
 
 
-class ChunkStore:
+class ChunkStore(TenantIndex):
     def __init__(
         self, opensearch: OpenSearch, *, index: str = INDEX_NAME, pipeline: str = SEARCH_PIPELINE
     ) -> None:
-        self._opensearch = opensearch
-        self._index = index
+        super().__init__(opensearch, index)
         self._pipeline = pipeline
 
     async def ensure_ready(self, embedding_model: str, dimensions: int) -> None:
@@ -58,11 +58,9 @@ class ChunkStore:
             "knn_mode": KNN_MODE,
             "compression_level": COMPRESSION_LEVEL,
         }
-        definition = await self._opensearch.index_definition(self._index)
-        if definition is None and not await self._opensearch.create_index(
-            self._index, self._index_body(expected, self._opensearch.number_of_replicas)
-        ):
-            definition = await self._opensearch.index_definition(self._index)  # created meanwhile
+        definition = await self._index_definition()
+        if definition is None and not await self._create_index(self._index_body(expected)):
+            definition = await self._index_definition()  # created meanwhile
         if definition is not None:
             meta = definition.get("mappings", {}).get("_meta", {})
             built = {key: meta.get(key) for key in expected}
@@ -71,7 +69,7 @@ class ChunkStore:
                     f"Index {self._index!r} was built with {built}, but ai-core is configured for "
                     f"{expected}. Set a new INDEX_NAME (features/documents/constants.py) and re-index."
                 )
-        await self._opensearch.put_search_pipeline(self._pipeline, _pipeline_body())
+        await self._put_search_pipeline(self._pipeline, _pipeline_body())
 
     async def write(
         self,
@@ -102,16 +100,15 @@ class ChunkStore:
             )
             for chunk, vector in zip(chunks, vectors, strict=True)
         ]
-        await self._opensearch.write(ctx, self._index, documents, refresh=refresh)
+        await self._write(ctx, documents, refresh=refresh)
 
     async def refresh(self) -> None:
-        await self._opensearch.refresh(self._index)
+        await self._refresh()
 
     async def fingerprints(self, ctx: RequestContext, document_id: str, revision: str) -> dict[int, str]:
         """The content hash of each chunk stored for a revision, by chunk number."""
-        hits = self._opensearch.iterate(
+        hits = self._iterate(
             ctx,
-            self._index,
             filters={"document_id": document_id, "revision": revision},
             fields=["number", "content_hash"],
             order_by="number",
@@ -124,9 +121,8 @@ class ChunkStore:
         """The stored vectors of some chunks of a revision, by chunk number."""
         if not numbers:
             return {}
-        hits = await self._opensearch.search(
+        hits = await self._search(
             ctx,
-            self._index,
             filters={"document_id": document_id, "revision": revision, "number": list(numbers)},
             size=len(numbers),
             fields=["number", "embedding"],
@@ -139,9 +135,8 @@ class ChunkStore:
 
     async def chunks(self, ctx: RequestContext, document_id: str, revision: str) -> list[Chunk]:
         """Every chunk of a revision, in document order, without vectors."""
-        hits = self._opensearch.iterate(
+        hits = self._iterate(
             ctx,
-            self._index,
             filters={"document_id": document_id, "revision": revision},
             fields=_CHUNK_FIELDS,
             order_by="number",
@@ -171,9 +166,8 @@ class ChunkStore:
                 "rescore": {"oversample_factor": RESCORE_OVERSAMPLE},
             },
         )
-        hits = await self._opensearch.hybrid_search(
+        hits = await self._hybrid_search(
             ctx,
-            self._index,
             query,
             filters={"document_id": document_id, "revision": revision},
             size=size,
@@ -191,26 +185,22 @@ class ChunkStore:
         ]
 
     async def delete_other_revisions(self, ctx: RequestContext, document_id: str, keep: str) -> int:
-        return await self._opensearch.delete(
-            ctx, self._index, filters={"document_id": document_id}, exclude={"revision": keep}
-        )
+        return await self._delete(ctx, filters={"document_id": document_id}, exclude={"revision": keep})
 
     async def delete(self, ctx: RequestContext, document_id: str) -> int:
-        return await self._opensearch.delete(ctx, self._index, filters={"document_id": document_id})
+        return await self._delete(ctx, filters={"document_id": document_id})
 
     @staticmethod
-    def _index_body(meta: dict[str, Any], replicas: int) -> dict[str, Any]:
+    def _index_body(meta: dict[str, Any]) -> dict[str, Any]:
+        """The index as this feature defines it. datastores adds the rest: `site_id` and routing
+        by site (tenant_index), the number of replicas (opensearch, from config)."""
         text = {"type": "text", "copy_to": "keywords"}
         return {
-            "settings": {
-                "index": {"knn": True, "number_of_shards": NUMBER_OF_SHARDS, "number_of_replicas": replicas}
-            },
+            "settings": {"index": {"knn": True, "number_of_shards": NUMBER_OF_SHARDS}},
             "mappings": {
                 "dynamic": "strict",
-                "_routing": {"required": True},  # by site: datastores.opensearch sets it
                 "_meta": meta,
                 "properties": {
-                    "site_id": {"type": "keyword"},
                     "document_id": {"type": "keyword"},
                     "revision": {"type": "keyword"},
                     "number": {"type": "integer"},

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import time
 from typing import Any
 
 import pytest
@@ -53,8 +55,8 @@ class _Connect:
 
 
 class FakeEngine:
-    """Behaviours (in order, one per attempt; the last repeats): ok, down, lost, sql_error,
-    duplicate."""
+    """Behaviours (in order, one per attempt; the last repeats): ok, down, hang, lost,
+    sql_error, duplicate."""
 
     def __init__(self, host: str, behaviours: list[str], calls: list[tuple[str, str]]) -> None:
         self.host, self.behaviours, self.calls = host, behaviours, calls
@@ -70,9 +72,11 @@ class FakeEngine:
         self.calls.append((self.host, "connect"))
         if self._current == "down":
             raise OperationalError("connect", {}, Exception(2003, "refused"))
+        if self._current == "hang":  # a host that drops packets: no answer at all
+            await asyncio.sleep(3600)
         return self
 
-    async def execute(self, statement: Any, params: dict[str, Any]) -> _Result:
+    async def execute(self, statement: Any, params: dict[str, Any] | None = None) -> _Result:
         self.calls.append((self.host, "execute"))
         self.statements.append((statement, params))
         if self._current == "lost":
@@ -269,3 +273,22 @@ def test_settings_drop_repeated_hosts_and_reject_urls() -> None:
             _db(primary_hosts=bad)
     with pytest.raises(ValueError):
         _db(replica_hosts=[])
+
+
+# --- startup check ---
+
+
+async def test_startup_check_is_bounded_and_checks_hosts_at_once(monkeypatch, caplog) -> None:
+    monkeypatch.setattr(mysql_module, "STARTUP_CHECK_SECONDS", 0.2)
+    db, _, _ = _mysql(p1="hang", p2="hang", r1="down")
+    started = time.monotonic()
+    with caplog.at_level(logging.INFO, logger="ai_core.datastores.mysql"):
+        await db.check_connections()  # never raises
+    assert time.monotonic() - started < 0.35  # two hanging hosts, waited for together
+    outcome = {r.fields["host"]: (r.getMessage(), r.fields.get("error")) for r in caplog.records}
+    assert outcome == {
+        "p1": ("mysql host unreachable", "TimeoutError"),
+        "p2": ("mysql host unreachable", "TimeoutError"),
+        "r1": ("mysql host unreachable", "OperationalError"),
+        "r2": ("mysql host reachable", None),
+    }

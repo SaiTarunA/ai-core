@@ -349,7 +349,7 @@ async def test_anthropic_errors(error: Exception, expected: type) -> None:
 
 def test_openai_counts_tokens_locally_for_known_and_new_models() -> None:
     known = openai_provider.count_tokens_locally("gpt-4.1-mini", "Summarise the last seven days.")
-    assert known == openai_provider.count_tokens_locally("gpt-6-sol", "Summarise the last seven days.")
+    assert known == openai_provider.count_tokens_locally("gpt-6-luna", "Summarise the last seven days.")
     assert known > 0  # gpt-6-* is unknown to tiktoken: o200k_base, the same as gpt-4.1-mini
 
 

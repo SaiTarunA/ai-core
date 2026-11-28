@@ -1,0 +1,23 @@
+# Rotates ai-core's logs (deploy/logrotate.conf). Started every hour by ai-core-logrotate.timer.
+# Runs as root, outside the app's sandbox; logrotate itself acts as ai-core (su in the config).
+# Uses logrotate's default state file, so it works with SELinux (Oracle Linux) unchanged.
+
+[Unit]
+Description=Rotate ai-core logs
+Documentation=file:///opt/ai-core/docs/DEPLOYMENT.md
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/logrotate /etc/ai-core/logrotate.conf
+Nice=19
+IOSchedulingClass=idle
+
+# Can write only the logs and logrotate's state.
+ProtectSystem=strict
+# "-": the log folder exists only once ai-core-api has started; until then, nothing to do.
+ReadWritePaths=-/var/log/ai-core /var/lib/logrotate
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+PrivateDevices=yes
+NoNewPrivileges=yes

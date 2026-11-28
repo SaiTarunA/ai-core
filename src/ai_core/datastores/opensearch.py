@@ -1,15 +1,14 @@
-"""OpenSearch: one async client per process, and the only way feature code reaches an index.
+"""OpenSearch: one async client per process. The connection only, like `mysql.py` for MySQL.
 
-ARCHITECTURE §10: indexes are shared by every site and routed by site (a site's documents sit on
-one shard), and every query carries the caller's site filter, added here, never by a feature.
-Features describe what they want (equality filters on their own fields, a hybrid text + vector
-query, documents to write) and never send a query body, so they cannot forget or widen the site
-filter. Document ids get the site as a prefix the same way, so one site can never overwrite or
-delete another's documents, even when both index the same file.
+Features never use this module directly: they subclass `datastores.tenant_index.TenantIndex`,
+which adds the caller's site to every document, id and query (ARCHITECTURE §10). This module
+gives that layer its unscoped building blocks (`raw_search`, `raw_bulk`, `raw_delete_by_query`;
+for `tenant_index.py` only, as `MySQL.fetch_all` is for `TenantRepository`) and handles what is
+the same for every index: the client, error translation, bulk retries, index administration,
+and the cluster-level index settings (replicas, from config).
 
-This module knows nothing about any index's fields (features define their mappings) except
-`site_id`, which it writes into every document. Query text, vectors, documents and results are
-never logged: they are user content.
+It knows nothing about any index's fields. Query text, vectors, documents and results are never
+logged: they are user content.
 """
 
 from __future__ import annotations
@@ -18,8 +17,7 @@ import asyncio
 import json
 import logging
 import time
-from collections.abc import AsyncIterator, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Mapping
 from typing import Any
 
 from opensearchpy import AsyncOpenSearch
@@ -34,37 +32,12 @@ from opensearchpy.exceptions import (
 )
 
 from ai_core.config import OpenSearchSettings
-from ai_core.context import RequestContext
 from ai_core.errors import DatastoreError, UpstreamUnavailableError
 
 log = logging.getLogger("ai_core.datastores.opensearch")
 
-SITE_FIELD = "site_id"  # written into every document, filtered on by every query
 BULK_BATCH = 500  # documents per bulk request
 _BULK_ATTEMPTS = 3  # per batch, while the cluster rejects it as too busy (429)
-
-Value = str | int | bool | list[str] | list[int]  # a list matches any of its items
-
-
-@dataclass(frozen=True, slots=True)
-class Hit:
-    id: str  # the feature's own id, without the site prefix
-    score: float | None
-    source: dict[str, Any]
-
-
-@dataclass(frozen=True, slots=True)
-class HybridQuery:
-    """Keyword (BM25 on `text_field`) and vector (kNN on `vector_field`) results of one query,
-    combined by the search pipeline `pipeline` (score normalisation and weights)."""
-
-    text_field: str
-    text: str
-    vector_field: str
-    vector: Sequence[float]
-    k: int  # nearest neighbours the vector part returns
-    pipeline: str
-    knn_options: Mapping[str, Any] | None = None  # e.g. {"method_parameters": {"ef_search": 100}}
 
 
 def create_client(settings: OpenSearchSettings) -> AsyncOpenSearch:
@@ -88,7 +61,7 @@ def create_client(settings: OpenSearchSettings) -> AsyncOpenSearch:
 class OpenSearch:
     def __init__(self, settings: OpenSearchSettings, client: AsyncOpenSearch | None = None) -> None:
         self._client = client if client is not None else create_client(settings)
-        self.number_of_replicas = settings.number_of_replicas
+        self._number_of_replicas = settings.number_of_replicas
 
     async def check_connection(self) -> None:
         """At startup: log whether the cluster answers. A cluster that is down at startup is
@@ -119,10 +92,17 @@ class OpenSearch:
         return dict(next(iter(response.values())))
 
     async def create_index(self, index: str, body: Mapping[str, Any]) -> bool:
-        """Create the index; False when it already exists (another process created it first)."""
+        """Create the index; False when it already exists (another process created it first).
+        The number of replicas is a cluster setting, from config: the body must not set it."""
+        settings = dict(body.get("settings", {}))
+        index_settings = dict(settings.get("index", {}))
+        if "number_of_replicas" in index_settings:
+            raise ValueError("number_of_replicas comes from AI_CORE_OPENSEARCH__NUMBER_OF_REPLICAS")
+        index_settings["number_of_replicas"] = self._number_of_replicas
+        full_body = {**body, "settings": {**settings, "index": index_settings}}
         async with _translated("create index", index):
             try:
-                await self._client.indices.create(index=index, body=dict(body))
+                await self._client.indices.create(index=index, body=full_body)
             except RequestError as exc:
                 if exc.error == "resource_already_exists_exception":
                     return False
@@ -134,157 +114,29 @@ class OpenSearch:
         async with _translated("put search pipeline", name):
             await self._client.search_pipeline.put(id=name, body=dict(body))
 
-    # -- tenant-scoped reads and writes -----------------------------------------------------
-
-    async def write(
-        self,
-        ctx: RequestContext,
-        index: str,
-        documents: Sequence[tuple[str, Mapping[str, Any]]],
-        *,
-        refresh: bool = True,
-    ) -> None:
-        """Index `(id, document)` pairs for the caller's site (replacing documents with the same
-        id). With `refresh`, they are searchable when this returns; a caller writing many batches
-        refreshes once at the end instead (`refresh`)."""
-        site = ctx.site_id
-        started = time.perf_counter()
-        for start in range(0, len(documents), BULK_BATCH):
-            lines: list[dict[str, Any]] = []
-            for local_id, document in documents[start : start + BULK_BATCH]:
-                lines.append({"index": {"_index": index, "_id": _scoped_id(site, local_id), "routing": site}})
-                lines.append({**document, SITE_FIELD: site})
-            await self._bulk(index, lines)
-        if refresh:
-            await self.refresh(index)
-        log.info(
-            "opensearch write",
-            extra={"fields": {"index": index, "documents": len(documents), "duration_ms": _ms(started)}},
-        )
-
     async def refresh(self, index: str) -> None:
         """Make everything written so far searchable (~0.1 s; otherwise within a second)."""
         async with _translated("refresh", index):
             await self._client.indices.refresh(index=index)
 
-    async def search(
-        self,
-        ctx: RequestContext,
-        index: str,
-        *,
-        filters: Mapping[str, Value],
-        size: int,
-        fields: Sequence[str] | None = None,
-        sort: Sequence[Mapping[str, Any]] = (),
-    ) -> list[Hit]:
-        """Documents of the caller's site matching every filter (a list value matches any of its
-        items). `fields`: only these source fields (None: all of them). At most 10,000 (the
-        cluster's result window): use `iterate` for more."""
-        body: dict[str, Any] = {"size": size, "query": {"bool": {"filter": _filters(ctx, filters)}}}
-        if fields is not None:
-            body["_source"] = list(fields)
-        if sort:
-            body["sort"] = [dict(item) for item in sort]
-        return await self._search(ctx, index, body, {})
+    # -- unscoped building blocks: for datastores.tenant_index only -------------------------
 
-    async def iterate(
-        self,
-        ctx: RequestContext,
-        index: str,
-        *,
-        filters: Mapping[str, Value],
-        fields: Sequence[str],
-        order_by: str,
-        page_size: int = 1000,
-    ) -> AsyncIterator[Hit]:
-        """Every matching document of the caller's site, in `order_by` order (a field that is
-        unique among the matches), page by page: no result window limit, little memory."""
-        after: list[Any] | None = None
-        while True:
-            body: dict[str, Any] = {
-                "size": page_size,
-                "query": {"bool": {"filter": _filters(ctx, filters)}},
-                "_source": list(fields),
-                "sort": [{order_by: "asc"}],
-            }
-            if after is not None:
-                body["search_after"] = after
-            async with _translated("search", index):
-                response = await self._client.search(index=index, body=body, params={"routing": ctx.site_id})
-            hits = response["hits"]["hits"]
-            for hit in hits:
-                yield _hit(ctx, hit)
-            if len(hits) < page_size:
-                return
-            after = hits[-1]["sort"]
-
-    async def hybrid_search(
-        self,
-        ctx: RequestContext,
-        index: str,
-        query: HybridQuery,
-        *,
-        filters: Mapping[str, Value],
-        size: int,
-        exclude_fields: Sequence[str] = (),
-    ) -> list[Hit]:
-        """The caller's site's documents matching every filter, ranked by keyword and vector
-        relevance together. The site filter is applied inside both parts, so it costs no recall."""
-        scope = _filters(ctx, filters)
-        knn: dict[str, Any] = {
-            "vector": list(query.vector),
-            "k": query.k,
-            "filter": {"bool": {"filter": scope}},
-            **(query.knn_options or {}),
-        }
-        body: dict[str, Any] = {
-            "size": size,
-            "query": {
-                "hybrid": {
-                    "queries": [
-                        {"bool": {"must": [{"match": {query.text_field: query.text}}], "filter": scope}},
-                        {"knn": {query.vector_field: knn}},
-                    ]
-                }
-            },
-        }
-        if exclude_fields:
-            body["_source"] = {"excludes": list(exclude_fields)}
-        return await self._search(ctx, index, body, {"search_pipeline": query.pipeline})
-
-    async def delete(
-        self,
-        ctx: RequestContext,
-        index: str,
-        *,
-        filters: Mapping[str, Value],
-        exclude: Mapping[str, Value] | None = None,
-    ) -> int:
-        """Delete the caller's site's documents matching every filter and none of `exclude`."""
-        query: dict[str, Any] = {"bool": {"filter": _filters(ctx, filters)}}
-        if exclude:
-            query["bool"]["must_not"] = [{"term": {field: value}} for field, value in exclude.items()]
-        params = {"routing": ctx.site_id, "refresh": "true", "conflicts": "proceed"}
-        async with _translated("delete", index):
-            response = await self._client.delete_by_query(index=index, body={"query": query}, params=params)
-        return int(response.get("deleted", 0))
-
-    async def _search(
-        self, ctx: RequestContext, index: str, body: dict[str, Any], params: dict[str, str]
-    ) -> list[Hit]:
+    async def raw_search(
+        self, index: str, body: dict[str, Any], params: dict[str, str]
+    ) -> list[dict[str, Any]]:
+        """One search request as given; the raw hits."""
         started = time.perf_counter()
         async with _translated("search", index):
-            response = await self._client.search(
-                index=index, body=body, params={**params, "routing": ctx.site_id}
-            )
-        hits = [_hit(ctx, hit) for hit in response["hits"]["hits"]]
+            response = await self._client.search(index=index, body=body, params=params)
+        hits: list[dict[str, Any]] = response["hits"]["hits"]
         log.info(
             "opensearch search",
             extra={"fields": {"index": index, "hits": len(hits), "duration_ms": _ms(started)}},
         )
         return hits
 
-    async def _bulk(self, index: str, lines: list[dict[str, Any]]) -> None:
+    async def raw_bulk(self, index: str, lines: list[dict[str, Any]]) -> None:
+        """One bulk request (action and document lines), retried while the cluster is busy."""
         # The body is built in a thread: 100 vectors are ~80 ms of JSON, which would hold up every
         # other request this process serves.
         body = await asyncio.to_thread(_ndjson, lines)
@@ -313,27 +165,11 @@ class OpenSearch:
                 raise UpstreamUnavailableError()
             raise DatastoreError("A search index operation failed.")
 
-
-def _filters(ctx: RequestContext, filters: Mapping[str, Value]) -> list[dict[str, Any]]:
-    """The site filter first, then the feature's: a value, or any of a list of values."""
-    if SITE_FIELD in filters:
-        raise ValueError(f"{SITE_FIELD} is bound from RequestContext; do not pass it.")
-    return [{"term": {SITE_FIELD: ctx.site_id}}] + [
-        {"terms": {field: list(value)}} if isinstance(value, list | tuple) else {"term": {field: value}}
-        for field, value in filters.items()
-    ]
-
-
-def _hit(ctx: RequestContext, hit: dict[str, Any]) -> Hit:
-    return Hit(
-        id=hit["_id"].removeprefix(f"{ctx.site_id}:"),
-        score=hit.get("_score"),
-        source={k: v for k, v in hit.get("_source", {}).items() if k != SITE_FIELD},
-    )
-
-
-def _scoped_id(site: str, local_id: str) -> str:
-    return f"{site}:{local_id}"
+    async def raw_delete_by_query(self, index: str, query: dict[str, Any], params: dict[str, str]) -> int:
+        """Delete the documents matching `query`; how many were deleted."""
+        async with _translated("delete", index):
+            response = await self._client.delete_by_query(index=index, body={"query": query}, params=params)
+        return int(response.get("deleted", 0))
 
 
 def _ndjson(lines: list[dict[str, Any]]) -> str:

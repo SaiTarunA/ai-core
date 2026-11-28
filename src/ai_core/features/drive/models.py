@@ -6,8 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import PurePath
 
-from ai_core.features.documents.constants import SUPPORTED_EXTENSIONS
-from ai_core.features.documents.models import Passage
+from ai_core.features.documents.models import SUPPORTED_EXTENSIONS, Passage
 from ai_core.features.drive.constants import EXPORTS, EXTENSIONS, GOOGLE_PREFIX
 
 

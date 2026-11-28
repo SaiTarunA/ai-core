@@ -8,6 +8,12 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
+# Limits other features need (they import this module and service.py, never constants.py):
+# `X as X` marks each as re-exported on purpose.
+from ai_core.features.documents.constants import MAX_FILE_BYTES as MAX_FILE_BYTES
+from ai_core.features.documents.constants import SUPPORTED_EXTENSIONS as SUPPORTED_EXTENSIONS
+from ai_core.features.documents.constants import TOP_K as TOP_K
+
 # Between the parts of a chunk's context: "Q3 plan › Budget › Travel".
 CONTEXT_SEPARATOR = " \N{SINGLE RIGHT-POINTING ANGLE QUOTATION MARK} "
 

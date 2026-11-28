@@ -38,8 +38,7 @@ from ai_core.errors import (
     UnreadableDocumentError,
     UnsupportedFileTypeError,
 )
-from ai_core.features.documents.constants import MAX_FILE_BYTES, TOP_K
-from ai_core.features.documents.models import Chunk
+from ai_core.features.documents.models import MAX_FILE_BYTES, TOP_K, Chunk
 from ai_core.features.documents.service import DocumentService
 from ai_core.features.drive.constants import (
     INLINE_WAIT_SECONDS,

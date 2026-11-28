@@ -19,6 +19,7 @@ through `datastores.tenant_repository`, which adds the site and user from Reques
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from collections.abc import Callable, Mapping
@@ -40,6 +41,8 @@ EngineFactory = Callable[[MySQLDatabase, str], AsyncEngine]
 MIN_POOL_SIZE = 50
 MAX_OVERFLOW = 20
 POOL_RECYCLE_SECONDS = 3600
+# Startup check only: how long one host gets to answer (aiomysql's own connect timeout is 60 s).
+STARTUP_CHECK_SECONDS = 10
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,17 +104,34 @@ class MySQL:
         }
 
     async def check_connections(self) -> None:
-        """Startup check: log which hosts answer. Never raises: a down host is not fatal."""
-        for name, database in self._databases.items():
-            for role, hosts in (("primary", database.primaries), ("replica", database.replicas)):
-                for host in hosts:
-                    fields = {"database": name, "role": role, "host": host.name}
-                    try:
-                        async with host.engine.connect() as conn:
-                            await conn.execute(text("SELECT 1"))
-                        log.info("mysql host reachable", extra={"fields": fields})
-                    except (SQLAlchemyError, OSError) as exc:
-                        log.warning("mysql host unreachable", extra={"fields": {**fields, **_describe(exc)}})
+        """Startup check: log which hosts answer. Never raises: a down host is not fatal.
+
+        All hosts are checked at once, each for at most STARTUP_CHECK_SECONDS, so unreachable
+        hosts cannot hold up a worker's start (gunicorn replaces a worker that starts too slowly).
+        """
+        await asyncio.gather(
+            *(
+                self._check_host(name, role, host)
+                for name, database in self._databases.items()
+                for role, hosts in (("primary", database.primaries), ("replica", database.replicas))
+                for host in hosts
+            )
+        )
+
+    async def _check_host(self, name: str, role: str, host: _Host) -> None:
+        fields = {"database": name, "role": role, "host": host.name}
+        try:
+            async with asyncio.timeout(STARTUP_CHECK_SECONDS):
+                async with host.engine.connect() as conn:
+                    await conn.execute(text("SELECT 1"))
+            log.info("mysql host reachable", extra={"fields": fields})
+        except TimeoutError:
+            log.warning(
+                "mysql host unreachable",
+                extra={"fields": {**fields, "error": "TimeoutError", "mysql_errno": None}},
+            )
+        except (SQLAlchemyError, OSError) as exc:
+            log.warning("mysql host unreachable", extra={"fields": {**fields, **_describe(exc)}})
 
     async def close(self) -> None:
         for database in self._databases.values():

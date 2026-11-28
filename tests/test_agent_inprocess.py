@@ -13,7 +13,7 @@ from fastmcp.exceptions import ToolError
 from ai_core.agent import mcp_client
 from ai_core.context import RequestContext
 from ai_core.mcp.servers import internal_server
-from ai_core.observability.logging import JsonFormatter
+from ai_core.observability.logging import TextFormatter
 
 
 def _ctx(user: str, site: str) -> RequestContext:
@@ -38,21 +38,21 @@ async def test_concurrent_users_stay_isolated(caller_tool: str) -> None:
     assert [(r["archive_id"], r["site_id"]) for r in results] == users
 
 
-class _JsonCapture(logging.Handler):
+class _LineCapture(logging.Handler):
     """Formats at emit time, like the real handler, while the call's log context is bound."""
 
     def __init__(self) -> None:
         super().__init__(level=logging.INFO)
-        self.setFormatter(JsonFormatter())
-        self.lines: list[dict] = []
+        self.setFormatter(TextFormatter())
+        self.lines: list[str] = []
 
     def emit(self, record: logging.LogRecord) -> None:
-        self.lines.append(json.loads(self.format(record)))
+        self.lines.append(self.format(record))
 
 
 async def test_tool_call_logs_carry_the_caller(caller_tool: str) -> None:
     ctx = _ctx("alice", "t1")
-    logger, capture = logging.getLogger("ai_core.mcp"), _JsonCapture()
+    logger, capture = logging.getLogger("ai_core.mcp"), _LineCapture()
     previous_level = logger.level
     logger.addHandler(capture)
     logger.setLevel(logging.INFO)
@@ -61,12 +61,12 @@ async def test_tool_call_logs_carry_the_caller(caller_tool: str) -> None:
     finally:
         logger.removeHandler(capture)
         logger.setLevel(previous_level)
-    lines = [line for line in capture.lines if line["message"] == "tool call"]
+    lines = [line for line in capture.lines if " - tool call | " in line]
     assert len(lines) == 1
-    assert lines[0]["archive_id"] == "alice"
-    assert lines[0]["site_id"] == "t1"
-    assert lines[0]["client"] == "in-app-agent"
-    assert lines[0]["request_id"] == ctx.request_id  # same id as the REST request
+    assert "archive_id=alice " in lines[0]
+    assert "site_id=t1 " in lines[0]
+    assert "client=in-app-agent" in lines[0]
+    assert f"request_id={ctx.request_id} " in lines[0]  # same id as the REST request
 
 
 async def test_no_bound_user_means_no_access(caller_tool: str) -> None:

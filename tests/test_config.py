@@ -107,3 +107,38 @@ def test_other_process_file_is_not_read(tmp_path: Path, monkeypatch) -> None:
     settings = ApiSettings(_env_file=env_files(".env.api"))  # type: ignore[call-arg]
 
     assert settings.user_token_audience == "ai-core"
+
+
+@pytest.mark.parametrize("bind", ["10.0.1.5:8000", "127.0.0.1:8000", "[fd00::5]:8000"])
+def test_bind_takes_an_ip_and_port(bind: str) -> None:
+    assert ApiSettings(bind=bind).bind == bind
+
+
+@pytest.mark.parametrize(
+    "bind", ["ai-core.internal:8000", "10.0.1.5", ":8000", "unix:/run/x.sock", "10.0.1.5:80 "]
+)
+def test_bind_rejects_anything_else(bind: str) -> None:
+    with pytest.raises(ValidationError):
+        ApiSettings(bind=bind)
+
+
+@pytest.mark.parametrize("workers", [0, 17])
+def test_worker_count_is_bounded(workers: int) -> None:
+    with pytest.raises(ValidationError):
+        ApiSettings(workers=workers)
+
+
+@pytest.mark.parametrize("environment", ["dev", "beta", "staging", "production"])
+def test_every_server_environment_gets_the_strict_rules(environment: str, monkeypatch) -> None:
+    monkeypatch.delenv("AI_CORE_USER_TOKEN_KEYS")
+    with pytest.raises(ValidationError, match="AI_CORE_USER_TOKEN_KEYS must be set"):
+        ApiSettings(environment=environment)
+    with pytest.raises(ValidationError, match="AI_CORE_ENABLE_API_DOCS"):
+        ApiSettings(
+            environment=environment, enable_api_docs=True, user_token_keys={"k1": _key(public_pem(NODE_KEY))}
+        )
+
+
+def test_unknown_environment_is_rejected() -> None:
+    with pytest.raises(ValidationError):
+        ApiSettings(environment="qa")

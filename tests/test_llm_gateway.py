@@ -131,14 +131,14 @@ async def test_one_model_for_everything_is_just_the_default_model() -> None:
 
 async def test_force_model_overrides_every_model_choice() -> None:
     entry = OperationChoice(model="claude-opus-5-5", max_output_tokens=900)
-    gateway, providers, _ = _gateway(_choices(chat_summary=entry), LLMSettings(force_model="gpt-6-sol"))
+    gateway, providers, _ = _gateway(_choices(chat_summary=entry), LLMSettings(force_model="gpt-6-luna"))
     await gateway.generate(CTX, SUMMARY, [Message.user("hi")])
     request = providers["openai"].requests[-1]
-    assert (request.model.key, request.max_output_tokens) == ("gpt-6-sol", 900)  # limits stay
+    assert (request.model.key, request.max_output_tokens) == ("gpt-6-luna", 900)  # limits stay
 
 
 async def test_web_search_and_effort_from_the_file() -> None:
-    general = OperationChoice(model="gpt-6-sol", web_search=True, effort="none")
+    general = OperationChoice(model="gpt-6-luna", web_search=True, effort="none")
     gateway, providers, _ = _gateway(_choices(general_query=general))
     await gateway.generate(CTX, SUMMARY, [Message.user("hi")])
     assert providers["openai"].requests[-1].web_search is False  # off unless the file says so
@@ -232,11 +232,11 @@ def test_operations_file_is_validated(tmp_path) -> None:
     with pytest.raises(ValueError):
         load_model_choices(missing_defaults)
     typo = tmp_path / "b.toml"
-    typo.write_text('[defaults]\nmodel = "gpt-6-sol"\nmax_output_tokens = 1\n[operations.x]\nmodle = "y"\n')
+    typo.write_text('[defaults]\nmodel = "gpt-6-luna"\nmax_output_tokens = 1\n[operations.x]\nmodle = "y"\n')
     with pytest.raises(ValueError):
         load_model_choices(typo)
     good = tmp_path / "c.toml"
-    good.write_text('[defaults]\nmodel = "gpt-6-sol"\nmax_output_tokens = 900\n[operations.chat_summary]\n')
+    good.write_text('[defaults]\nmodel = "gpt-6-luna"\nmax_output_tokens = 900\n[operations.chat_summary]\n')
     choices = load_model_choices(good)
     assert (
         choices.defaults.max_output_tokens == 900 and choices.operations["chat_summary"] == OperationChoice()

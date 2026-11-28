@@ -19,7 +19,7 @@ from ai_core.errors import (
     UnreadableDocumentError,
     UnsupportedFileTypeError,
 )
-from ai_core.features.documents.constants import MAX_FILE_BYTES
+from ai_core.features.documents.models import MAX_FILE_BYTES
 from ai_core.features.documents.service import EMBEDDING, DocumentService
 from ai_core.features.drive import service as service_module
 from ai_core.features.drive import summary as summary_module

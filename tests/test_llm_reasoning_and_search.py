@@ -21,7 +21,7 @@ from ai_core.llm.types import Citation, Message, ProviderState, Usage
     ("model", "effort", "plan"),
     [
         # OpenAI
-        ("gpt-6-sol", "none", ReasoningPlan(effort="none")),
+        ("gpt-6-luna", "none", ReasoningPlan(effort="none")),
         ("gpt-6.2-astra", "none", ReasoningPlan(effort="low")),  # rejects none: lowest level instead
         ("gpt-5.5", "max", ReasoningPlan(effort="xhigh")),  # no max: highest level below
         ("gpt-6-luna", "minimal", ReasoningPlan(effort="low")),  # no minimal: nearest level
@@ -63,7 +63,7 @@ def _request(model: str, **overrides: Any) -> ProviderRequest:
 
 
 def test_openai_reasoning_model_request() -> None:
-    kwargs = openai_provider.request_kwargs(_request("gpt-6-sol"))
+    kwargs = openai_provider.request_kwargs(_request("gpt-6-luna"))
     assert kwargs["reasoning"] == {"effort": "none"}
     assert "temperature" not in kwargs  # never sent to reasoning models
     assert kwargs["tools"] == [{"type": "web_search"}] and kwargs["tool_choice"] == "auto"
@@ -95,16 +95,16 @@ def _search_response() -> NS:
 
 
 def test_openai_search_response() -> None:
-    result = openai_provider.parse_response(_search_response(), _request("gpt-6-sol"))
+    result = openai_provider.parse_response(_search_response(), _request("gpt-6-luna"))
     assert result.text == "The rate rose."
     assert result.citations == (Citation("https://gov.example/tax", "Tax rules 2026"),)
     assert result.usage.web_searches == 2  # from tool_usage, not by counting items
 
 
 def test_openai_replays_its_reasoning_items_to_the_same_model() -> None:
-    result = openai_provider.parse_response(_search_response(), _request("gpt-6-sol"))
+    result = openai_provider.parse_response(_search_response(), _request("gpt-6-luna"))
     history = (Message.user("q"), result.message, Message.user("and now?"))
-    same = openai_provider.request_kwargs(_request("gpt-6-sol", messages=history))["input"]
+    same = openai_provider.request_kwargs(_request("gpt-6-luna", messages=history))["input"]
     assert [item.get("type") for item in same[1:4]] == ["reasoning", "web_search_call", "message"]
     assert same[1]["encrypted_content"] == "enc"
     other = openai_provider.request_kwargs(_request("gpt-5.5", messages=history))["input"]

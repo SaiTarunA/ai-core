@@ -20,7 +20,7 @@ def test_every_model_fits_the_billing_table() -> None:
 
 def test_billing_ids_follow_ai_model_details() -> None:
     assert get_model("gpt-4o-mini").billing_id == "4" and get_model("gpt-4.1").billing_id == "5"
-    assert int(get_model("gpt-6-sol").billing_id) >= 100  # placeholder until the table has it
+    assert int(get_model("gpt-6-luna").billing_id) >= 100  # placeholder until the table has it
 
 
 def test_billing_names_fit_for_dated_model_ids() -> None:
@@ -28,7 +28,7 @@ def test_billing_names_fit_for_dated_model_ids() -> None:
 
 
 def test_long_prompt_prices() -> None:
-    assert get_model("gpt-6-sol").prices_for(272_001).input == Decimal("4")
+    assert get_model("gpt-6-sol").prices_for(272_001).input == Decimal("4")  # a model with long-prompt rates
     haiku = get_model("claude-haiku-5-5")
     assert haiku.prices_for(100_000).input == Decimal("0.10")
     assert haiku.prices_for(100_001).input == Decimal("0.50")
