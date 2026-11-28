@@ -4,7 +4,8 @@
 -- Drive file ids are case-sensitive: id columns are ASCII with a binary collation, or two
 -- different files ("aB1", "ab1") would collide under the default case-insensitive collation.
 
--- One row per site and Drive file: the revision indexed and the summary. Written by ai-core.
+-- One row per site and Drive file: the file's metadata when it was indexed, the revision indexed
+-- and the summary. Written by ai-core.
 CREATE TABLE ai_drive_files (
   siteid            VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
   file_id           VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL
@@ -22,43 +23,7 @@ CREATE TABLE ai_drive_files (
   partial           TINYINT(1) NOT NULL DEFAULT 0 COMMENT 'only part of the text is indexed',
   indexed_at        DATETIME(3) NOT NULL,
   summary           MEDIUMTEXT NULL,
-  summary_revision  VARCHAR(80) CHARACTER SET ascii COLLATE ascii_bin NULL,
-  summary_text_hash CHAR(64) CHARACTER SET ascii NULL,
+  summary_text_hash CHAR(64) CHARACTER SET ascii NULL COMMENT 'text_hash of the text summarised',
   summarized_at     DATETIME(3) NULL,
   PRIMARY KEY (siteid, file_id)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
-
--- The background work on a file (per site): which revision, how far, its lease, how it ended.
--- One process works on a file at a time: it holds the lease and renews it while it works.
-CREATE TABLE ai_drive_jobs (
-  siteid        VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
-  file_id       VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
-  revision      VARCHAR(80) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
-  status        VARCHAR(16) NOT NULL COMMENT 'new | running | done | failed',
-  stage         VARCHAR(32) NOT NULL DEFAULT '' COMMENT 'queued | downloading | reading | embedding | summarising',
-  done          INT NOT NULL DEFAULT 0,
-  total         INT NOT NULL DEFAULT 0,
-  error_code    VARCHAR(64) NULL,
-  error_message VARCHAR(512) NULL,
-  retryable     TINYINT(1) NOT NULL DEFAULT 0 COMMENT '0: a fault of the file, not retried until it changes',
-  owner         CHAR(32) CHARACTER SET ascii NULL COMMENT 'the run holding the lease',
-  lease_until   DATETIME(3) NOT NULL,
-  started_at    DATETIME(3) NOT NULL,
-  updated_at    DATETIME(3) NOT NULL,
-  PRIMARY KEY (siteid, file_id)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
-
--- Each user's Google Drive connection. PROPOSED for the team that owns connecting Drive (it writes
--- this table; ai-core only reads `refresh_token` for the caller): name and columns to be agreed.
--- The refresh token is encrypted with Fernet (keys in AI_CORE_GOOGLE__TOKEN_ENCRYPTION_KEYS) and
--- was issued to the OAuth client in AI_CORE_GOOGLE__CLIENT_ID (scope drive.readonly or drive.file).
-CREATE TABLE ai_google_drive_connections (
-  archiveid     VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
-  siteid        VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
-  google_email  VARCHAR(320) NOT NULL,
-  refresh_token TEXT NOT NULL COMMENT 'Fernet token: never stored in the clear',
-  scopes        VARCHAR(1024) NOT NULL,
-  connected_at  DATETIME(3) NOT NULL,
-  revoked_at    DATETIME(3) NULL,
-  PRIMARY KEY (archiveid)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

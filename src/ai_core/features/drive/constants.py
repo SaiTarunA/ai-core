@@ -61,14 +61,8 @@ DRIVE_ATTEMPTS = 3  # per Drive request, while Google answers 429/5xx or the net
 INLINE_WAIT_SECONDS = 15
 POLL_SECONDS = 5
 MAX_WAIT_SECONDS = 120  # a 100 MB file took ~90 s
-# One process works on a file at a time: it holds a lease in MySQL, renewed while it works. If the
-# process dies, the lease runs out and the next request starts the work again (resuming it).
-JOB_LEASE_SECONDS = 120
-PROGRESS_EVERY_SECONDS = 2.0  # how often progress is saved
 MAX_JOBS_PER_PROCESS = 2  # files read at once by one process (each in a child of up to 3 GB)
-# A failure retrying may fix (Google or OpenAI busy) is retried by the next request after this;
-# others (unreadable file) only when the file changes.
-RETRY_FAILED_AFTER_SECONDS = 60
+MAX_REMEMBERED_FAILURES = 10_000  # unreadable files remembered per process (not read again)
 
 # Summaries are bounded: a document up to SUMMARY_INPUT_TOKENS in one call; up to
 # SUMMARY_MAX_TOKENS in parts of SUMMARY_PART_TOKENS, then the parts' notes together; beyond that,

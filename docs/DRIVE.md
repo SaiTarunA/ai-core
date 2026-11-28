@@ -31,11 +31,15 @@ Full contract, with examples: docs/drive/FRONTEND_API.md. In short:
 
 ## 2. For the team that connects Drive: the token store
 
+Every value ai-core assumes from another team is marked `TODO(external)` in the code
+(`grep -rn "TODO(external)" src .env.api.example`).
+
 ai-core never receives Google tokens from a caller. It reads the user's connection from MySQL, by
 the user in the verified token, and turns the refresh token into short-lived access tokens itself.
-**Proposed** (to agree): `ai_google_drive_connections` in docs/drive/schema.sql:
+The table is theirs, not ai-core's (its name and columns are to be agreed; ai-core uses the
+placeholder `ai_google_drive_connections`). ai-core needs, per user:
 
-- one row per user (`archiveid`, with `siteid`), `revoked_at` set when they disconnect;
+- the user (`archiveid`, with `siteid`), and a marker when they disconnect (`revoked_at`);
 - `refresh_token` encrypted with **Fernet**; ai-core decrypts with the keys in
   `AI_CORE_GOOGLE__TOKEN_ENCRYPTION_KEYS` (newest first; any of them decrypts, for rotation);
 - issued to the **same OAuth client** ai-core uses (`AI_CORE_GOOGLE__CLIENT_ID` / `CLIENT_SECRET`):
@@ -52,7 +56,7 @@ caller ─(user JWT)─► ai-core   POST /v1/drive-files/summary  or  /search
    3. Drive files.get with it: the user can open the file, and      else 404
       which content it holds (md5Checksum, or version for Google Docs/Sheets/Slides)
    4. stored revision = current?  yes → answer from the index / the stored summary
-                                  no  → background job (one per file, MySQL lease):
+                                  no  → background job (one per file, in the process):
           download (streamed to a temp file) → read and chunk (child process) →
           embed only changed chunks → write the new revision → switch → summarise if the text changed
 ```

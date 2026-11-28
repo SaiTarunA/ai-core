@@ -3,7 +3,6 @@ found (passages)."""
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
@@ -165,7 +164,3 @@ class IndexResult:
     # summary of the other), whatever happened to the file's name or metadata.
     text_hash: str
     truncated: bool = False  # only the first MAX_TEXT_BYTES of the text were indexed
-
-
-# Called as `await progress(stage, done, total)` while a document is processed.
-Progress = Callable[[str, int, int], Awaitable[None]]

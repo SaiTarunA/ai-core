@@ -469,6 +469,7 @@ def _embedding(key: str, billing_id: str, billing_name: str, price: str, *, dime
 
 
 _EMBEDDINGS = (
+    # opensips.ai_model_details once it is added there.
     _embedding("text-embedding-3-small", "140", "text-embed-3-small", "0.02", dimensions=1536),
     _embedding("text-embedding-3-large", "141", "text-embed-3-large", "0.13", dimensions=3072),
 )

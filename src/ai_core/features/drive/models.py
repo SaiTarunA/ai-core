@@ -64,47 +64,12 @@ class Download:
 
 @dataclass(frozen=True, slots=True)
 class FileRecord:
-    """What ai-core stored about a file (`ai_drive_files`, per site): the revision indexed, and the
-    summary with the revision it describes."""
+    """What ai-core stored about a file (`ai_drive_files`, per site)."""
 
-    file_id: str
-    name: str
-    mime_type: str
-    md5_checksum: str | None
-    drive_version: int | None
-    revision: str
-    text_hash: str
-    num_chunks: int
-    partial: bool  # only part of the file's text is indexed (MAX_TEXT_BYTES, or a partial export)
+    revision: str  # the revision indexed
+    text_hash: str  # of the text indexed
     summary: str | None
-    summary_revision: str | None
-    summary_text_hash: str | None
-
-
-@dataclass(frozen=True, slots=True)
-class DriveJob:
-    """The background work on a file (`ai_drive_jobs`): which revision, how far, how it ended."""
-
-    revision: str
-    status: str  # running | done | failed
-    stage: str  # downloading | reading | embedding | summarising
-    done: int
-    total: int
-    error_code: str | None
-    error_message: str | None
-    retryable: bool
-    leased: bool  # a process is working on it now (its lease has not run out)
-    retry_due: bool  # failed long enough ago to be retried (when retryable)
-
-
-@dataclass(frozen=True, slots=True)
-class FileProgress:
-    """The file is still being read, and how far the work got."""
-
-    file: DriveFile
-    stage: str
-    done: int
-    total: int
+    summary_text_hash: str | None  # of the text the summary was written from
 
 
 @dataclass(frozen=True, slots=True)

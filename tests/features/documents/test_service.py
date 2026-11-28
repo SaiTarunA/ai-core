@@ -32,7 +32,6 @@ class Setup:
         self.store = InMemoryChunkStore()
         self.service = DocumentService(self.store, gateway, reader=read_here)  # type: ignore[arg-type]
         self._tmp = tmp_path
-        self.progress: list[tuple[str, int, int]] = []
 
     def file(self, name: str, data: bytes) -> Path:
         path = self._tmp / name
@@ -40,9 +39,6 @@ class Setup:
         return path
 
     async def index(self, data: bytes, revision: str, previous: str | None = None, name: str = "handbook.md"):  # type: ignore[no-untyped-def]
-        async def progress(stage: str, done: int, total: int) -> None:
-            self.progress.append((stage, done, total))
-
         return await self.service.index(
             CTX,
             document_id="doc",
@@ -50,7 +46,6 @@ class Setup:
             filename=name,
             path=self.file(name, data),
             previous_revision=previous,
-            progress=progress,
         )
 
     @property
@@ -71,7 +66,6 @@ async def test_first_index_embeds_every_chunk_and_bills_it_to_the_caller(setup: 
     assert setup.store.revisions("site-a", "doc") == {"r1"}
     assert {record["operation"] for record in setup.billing.records} == {"document_embedding"}
     assert all(record["ctx"] is CTX for record in setup.billing.records)
-    assert setup.progress[0] == ("reading", 0, 0) and setup.progress[-1][1:] == (len(result.chunks),) * 2
 
 
 async def test_a_new_revision_embeds_only_the_changed_chunks(setup: Setup) -> None:

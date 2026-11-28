@@ -21,7 +21,7 @@ from ai_core.context import RequestContext
 from ai_core.errors import UnreadableDocumentError
 from ai_core.features.documents.chunking import text_hash
 from ai_core.features.documents.constants import EMBEDDING_BATCH, EMBEDDING_CONCURRENCY, MAX_TOP_K, TOP_K
-from ai_core.features.documents.models import Chunk, IndexResult, Passage, Progress, ReadDocument
+from ai_core.features.documents.models import Chunk, IndexResult, Passage, ReadDocument
 from ai_core.features.documents.parsing import read_in_child
 from ai_core.features.documents.store import ChunkStore
 from ai_core.llm.gateway import LLMGateway, Operation
@@ -31,10 +31,6 @@ log = logging.getLogger("ai_core.documents")
 EMBEDDING = Operation("document_embedding")  # chunks and questions, the same model for both
 
 Reader = Callable[[str, Path], Awaitable[ReadDocument]]
-
-
-async def _no_progress(stage: str, done: int, total: int) -> None:
-    pass
 
 
 class DocumentService:
@@ -57,13 +53,10 @@ class DocumentService:
         filename: str,
         path: Path,
         previous_revision: str | None = None,
-        progress: Progress | None = None,
     ) -> IndexResult:
         """Read, chunk and store one revision of a document from the file at `path`.
         `previous_revision`: the revision indexed before, whose unchanged chunks keep their vectors."""
-        report = progress or _no_progress
         started = time.perf_counter()
-        await report("reading", 0, 0)
         document = await self._read(filename, path)
         chunks = document.chunks
         if not chunks:
@@ -78,8 +71,7 @@ class DocumentService:
             stored = await self._store.fingerprints(ctx, document_id, previous_revision)
             previous = {content_hash: number for number, content_hash in stored.items()}
         todo = [chunk for chunk in chunks if written.get(chunk.number) != chunk.content_hash]
-        counts = {"done": len(chunks) - len(todo), "embedded": 0, "reused": len(chunks) - len(todo)}
-        await report("embedding", counts["done"], len(chunks))
+        counts = {"embedded": 0, "reused": len(chunks) - len(todo)}
         slots = asyncio.Semaphore(EMBEDDING_CONCURRENCY)
 
         async def batch(part: Sequence[Chunk]) -> None:
@@ -88,10 +80,8 @@ class DocumentService:
                 await self._store.write(
                     ctx, document_id, revision, part, [vectors[c.number] for c in part], refresh=False
                 )
-            counts["done"] += len(part)
             counts["embedded"] += embedded
             counts["reused"] += len(part) - embedded
-            await report("embedding", counts["done"], len(chunks))
 
         await _all([batch(todo[n : n + EMBEDDING_BATCH]) for n in range(0, len(todo), EMBEDDING_BATCH)])
         await self._store.refresh()

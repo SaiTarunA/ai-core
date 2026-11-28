@@ -5,8 +5,6 @@ files (waited for, one process per file, failures)."""
 from __future__ import annotations
 
 import asyncio
-import time
-from typing import Any
 
 import pytest
 
@@ -95,23 +93,6 @@ def setup() -> Setup:
     return Setup()
 
 
-def _job(revision: str, **values: Any) -> dict[str, Any]:
-    row: dict[str, Any] = {
-        "revision": revision,
-        "status": "new",
-        "stage": "",
-        "done": 0,
-        "total": 0,
-        "error_code": None,
-        "error_message": None,
-        "retryable": False,
-        "owner": None,
-        "lease_until": 0.0,
-        "updated_at": 0.0,
-    }
-    return row | values
-
-
 async def test_first_summary_reads_indexes_and_summarises_the_file(setup: Setup) -> None:
     setup.google.put(FILE_ID, "Handbook.md", "text/markdown", HANDBOOK, md5="aaa")
 
@@ -119,10 +100,10 @@ async def test_first_summary_reads_indexes_and_summarises_the_file(setup: Setup)
 
     assert result.summary == SUMMARY and result.file.revision == "md5:aaa"
     record = setup.repository.records[("1", FILE_ID)]
-    assert record.revision == record.summary_revision == "md5:aaa"
+    assert record.revision == "md5:aaa" and record.summary_text_hash == record.text_hash
     assert setup.google.downloads == 1 and setup.summaries_written == 1 and setup.embedded > 0
     assert {r["operation"] for r in setup.billing.records} == {"document_embedding", "drive_summary"}
-    assert setup.repository.jobs[("1", FILE_ID)]["status"] == "done"
+    assert setup.jobs.get(CTX, FILE_ID) is None  # the job is over
 
 
 async def test_the_same_revision_again_reads_and_writes_nothing_but_still_checks_access(setup: Setup) -> None:
@@ -140,7 +121,7 @@ async def test_the_same_revision_again_reads_and_writes_nothing_but_still_checks
 async def test_an_edited_file_is_indexed_again_embedding_only_what_changed(setup: Setup) -> None:
     setup.google.put(FILE_ID, "Handbook.md", "text/markdown", HANDBOOK, md5="aaa")
     first = await setup.summary()
-    chunks, embedded = setup.repository.records[("1", FILE_ID)].num_chunks, setup.embedded
+    chunks, embedded = setup.repository.saved[("1", FILE_ID)]["num_chunks"], setup.embedded
 
     edited = HANDBOOK.replace(b"Travel rule 3 ", b"Travel rule three ")
     setup.google.put(FILE_ID, "Handbook.md", "text/markdown", edited, md5="bbb")
@@ -165,7 +146,7 @@ async def test_a_renamed_google_doc_keeps_its_summary(setup: Setup) -> None:
     result = await setup.summary()
 
     assert result.file.revision == "v:8" and setup.summaries_written == 1  # same text, same summary
-    assert setup.repository.records[("1", FILE_ID)].summary_revision == "v:8"
+    assert setup.repository.records[("1", FILE_ID)].revision == "v:8"
 
 
 async def test_not_a_member_of_the_chat_is_not_found_before_drive_is_asked(setup: Setup) -> None:
@@ -310,37 +291,6 @@ async def test_a_file_not_ready_in_time_is_a_retryable_timeout(
     assert (await setup.summary()).summary == SUMMARY and setup.google.downloads == 1
 
 
-async def test_a_file_another_process_is_reading_is_not_read_twice(
-    setup: Setup, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(service_module, "POLL_SECONDS", 0.01)
-    monkeypatch.setattr(service_module, "MAX_WAIT_SECONDS", 0.05)
-    setup.google.put(FILE_ID, "Handbook.md", "text/markdown", HANDBOOK, md5="aaa")
-    setup.repository.jobs[("1", FILE_ID)] = _job(
-        "md5:aaa",
-        status="running",
-        owner="other-process",
-        lease_until=time.monotonic() + 60,
-        stage="embedding",
-        done=300,
-        total=900,
-    )
-
-    with pytest.raises(ProcessingTimeoutError):  # waited on the other process's work
-        await setup.service.summary(CTX, chat_id=42, file_id=FILE_ID)
-
-    assert setup.google.downloads == 0
-
-
-async def test_work_left_by_a_dead_process_is_taken_over_when_its_lease_runs_out(setup: Setup) -> None:
-    setup.google.put(FILE_ID, "Handbook.md", "text/markdown", HANDBOOK, md5="aaa")
-    setup.repository.jobs[("1", FILE_ID)] = _job(
-        "md5:aaa", status="running", owner="dead-process", lease_until=time.monotonic() - 1
-    )
-
-    assert (await setup.summary()).summary == SUMMARY
-
-
 async def test_a_file_that_cannot_be_read_fails_once_and_is_not_retried(setup: Setup) -> None:
     setup.google.put(FILE_ID, "blank.md", "text/markdown", b"\n\n", md5="aaa")
 
@@ -360,7 +310,7 @@ async def test_a_passing_failure_is_retried_by_the_next_request(setup: Setup) ->
 
     with pytest.raises(RuntimeError):
         await setup.service.summary(CTX, chat_id=42, file_id=FILE_ID)
-    assert setup.repository.jobs[("1", FILE_ID)]["retryable"]
+    assert setup.jobs.failure(CTX, FILE_ID, "md5:aaa") is None  # not remembered: may pass next time
 
     setup.store.fail_writes_after = None
     assert (await setup.summary()).summary == SUMMARY and setup.google.downloads == 2
@@ -371,7 +321,7 @@ async def test_a_partly_exported_file_says_so(setup: Setup) -> None:
     setup.google.partial_exports.add(FILE_ID)  # past Google's export limit: the first sheet as CSV
 
     await setup.summary()
-    assert setup.repository.records[("1", FILE_ID)].partial  # stored with the index
+    assert setup.repository.saved[("1", FILE_ID)]["partial"]  # stored with the index
 
 
 async def test_a_long_file_is_summarised_in_parts(setup: Setup, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -42,37 +42,21 @@ async def test_writes_are_scoped_to_the_callers_site() -> None:
     await repository.save_index(CTX, FILE, text_hash="h" * 64, num_chunks=12, num_pages=3, partial=True)
     saved = _params(mysql)
     assert saved["site_id"] == "7" and saved["revision"] == FILE.revision and saved["partial"] == 1
+    assert (saved["name"], saved["mime_type"]) == ("Handbook.pdf", "application/pdf")
+    assert (saved["md5_checksum"], saved["drive_version"]) == (FILE.md5_checksum, 57)
     assert saved["modified_time"] == datetime(2026, 11, 20, 10, 15)  # naive UTC for DATETIME
 
 
 async def test_a_file_record_is_read_from_the_primary_and_mapped() -> None:
     row = {
-        "file_id": FILE.file_id,
-        "name": "Handbook.pdf",
-        "mime_type": "application/pdf",
-        "md5_checksum": FILE.md5_checksum,
-        "drive_version": 57,
         "revision": FILE.revision,
         "text_hash": "h" * 64,
-        "num_chunks": 12,
-        "partial": 0,
         "summary": "- Leave is 24 days.",
-        "summary_revision": FILE.revision,
         "summary_text_hash": "h" * 64,
     }
     mysql = FakeMySQL([row])
 
     record = await DriveRepository(mysql).file_record(CTX, FILE.file_id)
 
-    assert record is not None and record.summary == "- Leave is 24 days." and not record.partial
+    assert record is not None and record.summary == "- Leave is 24 days." and record.revision == FILE.revision
     assert _params(mysql) == {"file_id": FILE.file_id, "site_id": "7"}
-
-
-async def test_claiming_a_job_creates_its_row_then_takes_it() -> None:
-    mysql = FakeMySQL()
-
-    assert await DriveRepository(mysql).claim_job(CTX, FILE.file_id, FILE.revision, "owner-1")
-
-    (_, insert, _), (_, claim, params) = mysql.calls
-    assert insert.startswith("INSERT INTO ai_drive_jobs") and claim.startswith("UPDATE ai_drive_jobs")
-    assert params["owner"] == "owner-1" and params["site_id"] == "7" and params["lease"] > 0

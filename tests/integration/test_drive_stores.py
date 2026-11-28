@@ -73,15 +73,19 @@ async def test_a_file_record_round_trips_and_an_upsert_keeps_the_summary(mysql: 
     file = _file()
 
     await repository.save_index(ctx, file, text_hash="h" * 64, num_chunks=12, num_pages=3, partial=True)
-    await repository.save_summary(
-        ctx, file.file_id, revision=file.revision, text_hash="h" * 64, summary="- S"
-    )
-    renamed = _file(name="Handbook (final).pdf")
-    await repository.save_index(ctx, renamed, text_hash="h" * 64, num_chunks=12, num_pages=3, partial=False)
+    await repository.save_summary(ctx, file.file_id, text_hash="h" * 64, summary="- S")
+    edited = _file(revision_md5="b" * 32, name="Handbook (final).pdf")
+    await repository.save_index(ctx, edited, text_hash="e" * 64, num_chunks=13, num_pages=3, partial=False)
 
     record = await repository.file_record(ctx, file.file_id)
-    assert record is not None and record.name == "Handbook (final).pdf" and not record.partial
-    assert record.summary == "- S" and record.summary_revision == file.revision == record.revision
+    assert record is not None and (record.revision, record.text_hash) == (edited.revision, "e" * 64)
+    assert record.summary == "- S" and record.summary_text_hash == "h" * 64  # kept, now out of date
+    [row] = await mysql.fetch_all(
+        "streams",
+        "SELECT name, num_chunks, partial FROM ai_drive_files WHERE siteid = :s AND file_id = :f",
+        {"s": ctx.site_id, "f": file.file_id},
+    )
+    assert (row["name"], row["num_chunks"], row["partial"]) == ("Handbook (final).pdf", 13, 0)
     assert await repository.file_record(_ctx(), file.file_id) is None  # another site sees nothing
 
 
@@ -99,70 +103,6 @@ async def test_file_ids_are_case_sensitive(mysql: MySQL) -> None:
 
 
 @mysql_only
-async def test_one_process_at_a_time_holds_a_file(mysql: MySQL) -> None:
-    ctx, repository = _ctx(), DriveRepository(mysql)
-
-    assert await repository.claim_job(ctx, "file_123456789", "md5:a", "owner-1")
-    assert not await repository.claim_job(ctx, "file_123456789", "md5:a", "owner-2")  # leased
-
-    await repository.job_progress(ctx, "file_123456789", "owner-1", stage="embedding", done=3, total=9)
-    job = await repository.job(ctx, "file_123456789")
-    assert (
-        job is not None
-        and job.leased
-        and (job.status, job.stage, job.done, job.total) == ("running", "embedding", 3, 9)
-    )
-
-    await repository.job_done(ctx, "file_123456789", "owner-1")
-    assert (await repository.job(ctx, "file_123456789")).status == "done"  # type: ignore[union-attr]
-    assert await repository.claim_job(ctx, "file_123456789", "md5:b", "owner-2")  # the next revision
-
-
-@mysql_only
-async def test_an_expired_lease_is_taken_over(mysql: MySQL) -> None:
-    ctx, repository = _ctx(), DriveRepository(mysql)
-    assert await repository.claim_job(ctx, "file_123456789", "md5:a", "dead-owner")
-    await mysql.execute(
-        "streams",
-        "UPDATE ai_drive_jobs SET lease_until = UTC_TIMESTAMP(3) - INTERVAL 1 SECOND WHERE siteid = :s",
-        {"s": ctx.site_id},
-    )
-
-    assert await repository.claim_job(ctx, "file_123456789", "md5:a", "owner-2")
-    # The dead run can no longer write: progress and results are bound to the owner.
-    await repository.job_done(ctx, "file_123456789", "dead-owner")
-    assert (await repository.job(ctx, "file_123456789")).status == "running"  # type: ignore[union-attr]
-
-
-@mysql_only
-async def test_failures_of_the_file_wait_for_a_new_revision_others_are_retried(mysql: MySQL) -> None:
-    ctx, repository = _ctx(), DriveRepository(mysql)
-    assert await repository.claim_job(ctx, "file_123456789", "md5:a", "o1")
-    await repository.job_failed(
-        ctx, "file_123456789", "o1", code="unreadable_document", message="No text.", retryable=False
-    )
-    assert not await repository.claim_job(ctx, "file_123456789", "md5:a", "o2")
-    job = await repository.job(ctx, "file_123456789")
-    assert job is not None and (job.status, job.error_code, job.retryable) == (
-        "failed",
-        "unreadable_document",
-        False,
-    )
-    assert await repository.claim_job(ctx, "file_123456789", "md5:b", "o2")  # the file changed
-
-    await repository.job_failed(
-        ctx, "file_123456789", "o2", code="upstream_unavailable", message="", retryable=True
-    )
-    assert not await repository.claim_job(ctx, "file_123456789", "md5:b", "o3")  # too soon
-    await mysql.execute(
-        "streams",
-        "UPDATE ai_drive_jobs SET updated_at = UTC_TIMESTAMP(3) - INTERVAL 61 SECOND WHERE siteid = :s",
-        {"s": ctx.site_id},
-    )
-    assert await repository.claim_job(ctx, "file_123456789", "md5:b", "o3")
-
-
-@mysql_only
 async def test_membership_and_the_drive_connection_are_read_for_the_caller(mysql: MySQL) -> None:
     ctx, repository = _ctx("arch-77"), DriveRepository(mysql)
     await mysql.execute(
@@ -173,6 +113,7 @@ async def test_membership_and_the_drive_connection_are_read_for_the_caller(mysql
     )
     await mysql.execute(
         "streams",
+        # The test page's stand-in for the Drive-connection team's table (testui/local_schema.sql).
         "REPLACE INTO ai_google_drive_connections (archiveid, siteid, google_email, refresh_token, scopes, "
         "connected_at) VALUES (:a, :s, 'a@example.com', 'gAAAA-token', 'drive.readonly', UTC_TIMESTAMP(3))",
         {"a": "arch-77", "s": ctx.site_id},
@@ -260,9 +201,8 @@ async def test_vectors_and_fingerprints_read_back(chunks: tuple[ChunkStore, Open
     assert set(vectors) == {3, 7} and vectors[3] == pytest.approx([x / norm for x in _vector(3)], rel=1e-5)
     paged = [
         hit
-        async for hit in opensearch.iterate(
+        async for hit in store._iterate(
             ctx,
-            store._index,
             filters={"document_id": "gdrive:f"},
             fields=["number"],
             order_by="number",

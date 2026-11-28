@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import time
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -14,9 +13,8 @@ from cryptography.fernet import Fernet
 from ai_core.config import GoogleSettings
 from ai_core.context import RequestContext
 from ai_core.errors import ConnectionRequiredError, NotFoundError
-from ai_core.features.drive.constants import JOB_LEASE_SECONDS
 from ai_core.features.drive.google import NOT_FOUND
-from ai_core.features.drive.models import Download, DriveFile, DriveJob, FileRecord
+from ai_core.features.drive.models import Download, DriveFile, FileRecord
 
 FERNET_KEY = Fernet.generate_key()
 GOOGLE = GoogleSettings(
@@ -29,15 +27,13 @@ def encrypted(refresh_token: str) -> str:
 
 
 class InMemoryDriveRepository:
-    """`DriveRepository` over dicts: chat members, Drive connections, file records, chat links and
-    jobs (with the same claim rules as the SQL: no live lease, no retrying a fault of the file)."""
+    """`DriveRepository` over dicts: chat members, Drive connections and file records."""
 
     def __init__(self) -> None:
         self.members: set[tuple[str, str, int]] = set()  # site, archive id, chat id
         self.connections: dict[tuple[str, str], str] = {}  # site, archive id -> encrypted token
         self.records: dict[tuple[str, str], FileRecord] = {}
-        self.jobs: dict[tuple[str, str], dict[str, Any]] = {}
-        self.retry_failed_after = 0.0  # seconds; the SQL uses RETRY_FAILED_AFTER_SECONDS
+        self.saved: dict[tuple[str, str], dict[str, Any]] = {}  # metadata written with each index
 
     def connect(self, ctx: RequestContext, refresh_token: str, *chat_ids: int) -> None:
         self.connections[(ctx.site_id, ctx.archive_id)] = encrypted(refresh_token)
@@ -62,108 +58,23 @@ class InMemoryDriveRepository:
         num_pages: int | None,
         partial: bool,
     ) -> None:
+        self.saved[(ctx.site_id, file.file_id)] = {
+            "file": file,
+            "num_chunks": num_chunks,
+            "num_pages": num_pages,
+            "partial": partial,
+        }
         old = self.records.get((ctx.site_id, file.file_id))
         self.records[(ctx.site_id, file.file_id)] = FileRecord(
-            file_id=file.file_id,
-            name=file.name,
-            mime_type=file.mime_type,
-            md5_checksum=file.md5_checksum,
-            drive_version=file.version,
             revision=file.revision,
             text_hash=text_hash,
-            num_chunks=num_chunks,
-            partial=partial,
             summary=old.summary if old else None,
-            summary_revision=old.summary_revision if old else None,
             summary_text_hash=old.summary_text_hash if old else None,
         )
 
-    async def save_summary(
-        self, ctx: RequestContext, file_id: str, *, revision: str, text_hash: str, summary: str
-    ) -> None:
+    async def save_summary(self, ctx: RequestContext, file_id: str, *, text_hash: str, summary: str) -> None:
         old = self.records[(ctx.site_id, file_id)]
-        self.records[(ctx.site_id, file_id)] = replace(
-            old, summary=summary, summary_revision=revision, summary_text_hash=text_hash
-        )
-
-    async def job(self, ctx: RequestContext, file_id: str) -> DriveJob | None:
-        row = self.jobs.get((ctx.site_id, file_id))
-        if row is None:
-            return None
-        now = time.monotonic()
-        return DriveJob(
-            revision=row["revision"],
-            status=row["status"],
-            stage=row["stage"],
-            done=row["done"],
-            total=row["total"],
-            error_code=row["error_code"],
-            error_message=row["error_message"],
-            retryable=row["retryable"],
-            leased=row["lease_until"] > now,
-            retry_due=row["updated_at"] < now - self.retry_failed_after,
-        )
-
-    async def claim_job(self, ctx: RequestContext, file_id: str, revision: str, owner: str) -> bool:
-        now = time.monotonic()
-        row = self.jobs.setdefault((ctx.site_id, file_id), _new_job(revision))
-        if row["status"] == "running" and row["lease_until"] >= now:
-            return False  # another process works on it
-        if row["status"] == "failed" and row["revision"] == revision:
-            if not row["retryable"] or row["updated_at"] > now - self.retry_failed_after:
-                return False
-        row |= {
-            "revision": revision,
-            "status": "running",
-            "stage": "queued",
-            "done": 0,
-            "total": 0,
-            "error_code": None,
-            "error_message": None,
-            "retryable": False,
-            "owner": owner,
-            "lease_until": now + JOB_LEASE_SECONDS,
-            "updated_at": now,
-        }
-        return True
-
-    async def job_progress(
-        self, ctx: RequestContext, file_id: str, owner: str, *, stage: str, done: int, total: int
-    ) -> None:
-        row = self.jobs[(ctx.site_id, file_id)]
-        if row["owner"] == owner and row["status"] == "running":
-            now = time.monotonic()
-            row |= {"stage": stage, "done": done, "total": total, "lease_until": now + JOB_LEASE_SECONDS}
-            row["updated_at"] = now
-
-    async def job_done(self, ctx: RequestContext, file_id: str, owner: str) -> None:
-        row = self.jobs[(ctx.site_id, file_id)]
-        if row["owner"] == owner:
-            row |= {"status": "done", "stage": "", "updated_at": time.monotonic()}
-
-    async def job_failed(
-        self, ctx: RequestContext, file_id: str, owner: str, *, code: str, message: str, retryable: bool
-    ) -> None:
-        row = self.jobs[(ctx.site_id, file_id)]
-        if row["owner"] == owner:
-            row |= {"status": "failed", "error_code": code, "error_message": message, "retryable": retryable}
-            row["updated_at"] = time.monotonic()
-
-
-def _new_job(revision: str) -> dict[str, Any]:
-    return {
-        "revision": revision,
-        "status": "new",
-        "stage": "",
-        "done": 0,
-        "total": 0,
-        "error_code": None,
-        "error_message": None,
-        "retryable": False,
-        "owner": None,
-        "lease_until": 0.0,
-        "updated_at": 0.0,
-    }
+        self.records[(ctx.site_id, file_id)] = replace(old, summary=summary, summary_text_hash=text_hash)
 
 
 class FakeGoogle:

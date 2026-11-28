@@ -138,9 +138,10 @@ class GoogleSettings(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
+    # TODO(external): all three come from the Drive-connection team. The keys assume they encrypt
+    # refresh tokens with Fernet (newest key first; every key decrypts).
     client_id: str = Field(min_length=1)
     client_secret: SecretStr
-    # Fernet keys, newest first: the first encrypts, every one decrypts (key rotation).
     token_encryption_keys: list[SecretStr] = Field(min_length=1)
 
 

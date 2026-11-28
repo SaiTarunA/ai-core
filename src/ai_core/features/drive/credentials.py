@@ -53,6 +53,8 @@ class DriveCredentials:
     ) -> None:
         self._repository = repository
         self._google = google
+        # TODO(external): assumes the Drive-connection team encrypts refresh tokens with Fernet, with
+        # keys shared with ai-core. Change this if they store them another way.
         self._fernet = MultiFernet([Fernet(key.get_secret_value()) for key in settings.token_encryption_keys])
         self._cache = cache
 
