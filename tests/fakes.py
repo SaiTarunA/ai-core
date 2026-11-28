@@ -6,22 +6,50 @@
 - `FakeMySQL`: answers queries with rows you choose, records every call with its parameters
   (so tests can assert the site and user were bound from the context, not from the caller).
 - `FakeLLMProvider` + `make_gateway()`: a real `LLMGateway` (real operations, billing, logging)
-  in front of a provider that answers with text you choose and records each request.
+  in front of a provider that answers with text you choose and records each request. Its
+  embeddings are bag-of-words vectors: texts sharing words get similar vectors.
+- `FakeOpenSearchClient` + `fake_opensearch()`: the real `datastores.opensearch.OpenSearch` (site
+  scoping included) in front of a client that records every request instead of sending it.
 """
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Callable, Mapping
+import hashlib
+import json
+import math
+import re
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from typing import Any
 
-from ai_core.config import LLMSettings
+from opensearchpy.exceptions import NotFoundError, RequestError
+
+from ai_core.config import LLMSettings, OpenSearchSettings
 from ai_core.context import RequestContext
 from ai_core.datastores.mysql import ExecuteResult
+from ai_core.datastores.opensearch import OpenSearch
 from ai_core.llm.catalog import ModelSpec
 from ai_core.llm.choices import Defaults, ModelChoices, OperationChoice
 from ai_core.llm.gateway import LLMGateway
 from ai_core.llm.providers.base import ProviderRequest, UsageSink
-from ai_core.llm.types import LLMResponse, Message, StreamCompleted, StreamEvent, TextDelta, Usage
+from ai_core.llm.types import (
+    EmbeddingResult,
+    LLMResponse,
+    Message,
+    StreamCompleted,
+    StreamEvent,
+    TextDelta,
+    Usage,
+)
+
+
+def word_vector(text: str, dimensions: int) -> list[float]:
+    """A unit vector from the words of `text`: texts sharing words point the same way."""
+    vector = [0.0] * dimensions
+    vector[0] = 0.01  # never the zero vector (its cosine is undefined)
+    for word in re.findall(r"\w+", text.lower()):
+        vector[int(hashlib.md5(word.encode()).hexdigest(), 16) % dimensions] += 1.0
+    norm = math.sqrt(sum(x * x for x in vector))
+    return [x / norm for x in vector]
 
 
 def make_ctx(
@@ -68,6 +96,7 @@ class FakeLLMProvider:
         self.text = text
         self.usage = usage or Usage(input_tokens=1000, output_tokens=100)
         self.requests: list[ProviderRequest] = []
+        self.embedded: list[list[str]] = []  # the texts of each embed call
 
     def _response(self, request: ProviderRequest) -> LLMResponse:
         message = Message("assistant", self.text)
@@ -86,6 +115,11 @@ class FakeLLMProvider:
 
     async def count_tokens(self, model: ModelSpec, text: str) -> int:
         return len(text.split())  # one token per word
+
+    async def embed(self, model: ModelSpec, texts: Sequence[str]) -> EmbeddingResult:
+        self.embedded.append(list(texts))
+        vectors = [word_vector(text, model.dimensions or 8) for text in texts]
+        return EmbeddingResult(vectors, Usage(input_tokens=sum(len(t.split()) for t in texts)))
 
     async def close(self) -> None:
         pass
@@ -108,16 +142,90 @@ class RecordingBilling:
 def make_gateway(
     *operations: str,
     provider: FakeLLMProvider | None = None,
-    model: str = "gpt-6-sol",
+    model: str = "gpt-6-luna",
     max_output_tokens: int = 1000,
+    embedding_operations: Sequence[str] = (),
+    embedding_model: str = "text-embedding-3-small",
 ) -> tuple[LLMGateway, FakeLLMProvider, RecordingBilling]:
     """A real LLMGateway whose operations.toml holds `[defaults]` plus an empty entry for each
-    named operation. The provider answers for every model."""
+    named operation, and an entry using `embedding_model` for each embedding operation. The
+    provider answers for every model."""
     provider = provider or FakeLLMProvider()
     billing = RecordingBilling()
+    entries = {name: OperationChoice() for name in operations}
+    entries |= {name: OperationChoice(model=embedding_model) for name in embedding_operations}
     choices = ModelChoices(
-        defaults=Defaults(model=model, max_output_tokens=max_output_tokens),
-        operations={name: OperationChoice() for name in operations},
+        defaults=Defaults(model=model, max_output_tokens=max_output_tokens), operations=entries
     )
     providers = {"openai": provider, "anthropic": provider}
     return LLMGateway(providers, billing, LLMSettings(), choices), provider, billing
+
+
+class _FakeIndices:
+    def __init__(self) -> None:
+        self.refreshed: list[str] = []
+        self.existing: dict[str, Any] = {}
+        self.created: list[tuple[str, Any]] = []
+
+    async def refresh(self, index: str) -> None:
+        self.refreshed.append(index)
+
+    async def get(self, index: str) -> dict[str, Any]:
+        if index not in self.existing:
+            raise NotFoundError(404, "index_not_found_exception", {})
+        return {index: self.existing[index]}
+
+    async def create(self, index: str, body: Any) -> None:
+        if index in self.existing:
+            raise RequestError(400, "resource_already_exists_exception", {})
+        self.created.append((index, body))
+
+
+class _FakePipelines:
+    def __init__(self) -> None:
+        self.put_calls: list[tuple[str, Any]] = []
+
+    async def put(self, id: str, body: Any) -> None:
+        self.put_calls.append((id, body))
+
+
+class FakeOpenSearchClient:
+    """Stands in for `opensearchpy.AsyncOpenSearch`: records bulk writes, searches and deletes;
+    every search answers with `hits` (raw OpenSearch hits, ids with their site prefix)."""
+
+    def __init__(self, hits: list[dict[str, Any]] | None = None) -> None:
+        self.indices = _FakeIndices()
+        self.search_pipeline = _FakePipelines()
+        self.hits = hits or []
+        self.bulks: list[list[dict[str, Any]]] = []
+        self.bulk_responses: list[dict[str, Any]] = []
+        self.searches: list[dict[str, Any]] = []
+        self.deletes: list[dict[str, Any]] = []
+        self.error: Exception | None = None
+
+    async def bulk(self, body: str) -> dict[str, Any]:
+        self.bulks.append([json.loads(line) for line in body.splitlines()])  # NDJSON, one line each
+        return self.bulk_responses.pop(0) if self.bulk_responses else {"errors": False, "items": []}
+
+    async def search(self, index: str, body: dict[str, Any], params: dict[str, str]) -> dict[str, Any]:
+        if self.error:
+            raise self.error
+        self.searches.append({"index": index, "body": body, "params": params})
+        return {"hits": {"hits": self.hits}}
+
+    async def delete_by_query(
+        self, index: str, body: dict[str, Any], params: dict[str, str]
+    ) -> dict[str, Any]:
+        self.deletes.append({"index": index, "body": body, "params": params})
+        return {"deleted": 3}
+
+    async def ping(self) -> bool:
+        return True
+
+    async def close(self) -> None:
+        pass
+
+
+def fake_opensearch(client: FakeOpenSearchClient | None = None) -> OpenSearch:
+    settings = OpenSearchSettings(hosts=["http://localhost:9200"], number_of_replicas=0)
+    return OpenSearch(settings, client=client or FakeOpenSearchClient())  # type: ignore[arg-type]

@@ -21,6 +21,7 @@ from decimal import Decimal
 from typing import Literal
 
 Provider = Literal["openai", "anthropic"]
+ModelKind = Literal["llm", "embedding"]
 NoReasoning = Literal[
     "not_a_reasoning_model",  # nothing to turn off
     "effort_none",  # OpenAI: reasoning.effort "none"
@@ -71,6 +72,10 @@ class ModelSpec:
     web_search_tool: str | None = None  # the provider's hosted web search tool type
     web_search_price: Decimal = _PER_SEARCH
     deprecated: bool = False
+    # "embedding": turns text into vectors (`LLMGateway.embed`); it cannot generate, and an LLM
+    # cannot embed. `max_input_tokens` is then per text, and `dimensions` the vector size.
+    kind: ModelKind = "llm"
+    dimensions: int | None = None
 
     @property
     def billing_provider(self) -> str:
@@ -447,7 +452,28 @@ _ANTHROPIC = (
     ),
 )
 
-_MODELS = _OPENAI + _ANTHROPIC
+
+def _embedding(key: str, billing_id: str, billing_name: str, price: str, *, dimensions: int) -> ModelSpec:
+    """An OpenAI embedding model: input tokens only (no output), at most 8,191 tokens per text."""
+    return ModelSpec(
+        key=key,
+        provider="openai",
+        billing_id=billing_id,
+        billing_name=billing_name,  # the full name does not fit ai_billing_info.modelname (20)
+        max_input_tokens=8191,
+        max_output_tokens=0,
+        prices=_p(price, price, price, "0"),
+        kind="embedding",
+        dimensions=dimensions,
+    )
+
+
+_EMBEDDINGS = (
+    _embedding("text-embedding-3-small", "140", "text-embed-3-small", "0.02", dimensions=1536),
+    _embedding("text-embedding-3-large", "141", "text-embed-3-large", "0.13", dimensions=3072),
+)
+
+_MODELS = _OPENAI + _ANTHROPIC + _EMBEDDINGS
 MODELS: dict[str, ModelSpec] = {model.key: model for model in _MODELS}
 
 

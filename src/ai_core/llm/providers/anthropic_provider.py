@@ -22,6 +22,7 @@ from ai_core.llm.catalog import ModelSpec
 from ai_core.llm.providers.base import ProviderRequest, UsageSink
 from ai_core.llm.types import (
     Citation,
+    EmbeddingResult,
     LLMResponse,
     Message,
     ProviderState,
@@ -106,6 +107,11 @@ class AnthropicProvider:
         except anthropic.AnthropicError as exc:
             raise _mapped(exc) from None
         return counted.input_tokens
+
+    async def embed(self, model: ModelSpec, texts: Sequence[str]) -> EmbeddingResult:
+        """Anthropic offers no embedding models; the catalog never lists one for this provider."""
+        log.error("anthropic has no embedding models", extra={"fields": {"model": model.key}})
+        raise LLMError()
 
     async def close(self) -> None:
         await self._client.close()

@@ -228,8 +228,11 @@ All four must pass. Then check:
   does, a feature that reads chats or files must check access itself in its service, with
   scoped queries as in the example, and call it out in the pull request so it moves into
   `access.py` later. Never skip the check.
-- **Redis** (`datastores/redis.py`, `keys.py`) and **OpenSearch**: not wired yet. They are added
-  when the first feature needs them; ask before adding a client of your own.
+- **Redis** (`datastores/redis.py`, `keys.py`): not wired yet. It is added when the first feature
+  needs it; ask before adding a client of your own.
+- **OpenSearch**: an index store subclasses `TenantIndex` (`datastores/tenant_index.py`), as a
+  repository subclasses `TenantRepository`; see `features/documents/store.py`. The feature owns
+  the index name, mapping and pipeline; `TenantIndex` adds the site to everything.
 - **Conversation history** across requests: not decided yet.
 - **MCP tools** for the in-app agent: the server works, but has no tools yet. See AGENTS.md,
   "Add a tool".

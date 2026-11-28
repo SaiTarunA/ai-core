@@ -46,8 +46,8 @@ Security:
   never use it alone to find a user).
 - Every feature method takes `ctx: RequestContext` as its first argument and enforces channel
   and file permissions itself (via `governance/access.py`). Never rely on the caller to check.
-- Every MySQL query goes through the tenant-scoped base repository. Every OpenSearch query
-  goes through the query builder that adds the tenant filter. Every Redis key is built by
+- Every MySQL query goes through the tenant-scoped base repository. Every OpenSearch request
+  goes through the tenant-scoped base index (`datastores/tenant_index.py`), which adds the site. Every Redis key is built by
   `datastores/keys.py`.
 - Never mount or serve the internal MCP server over HTTP. It is in-process only.
 - Never forward a token received from one party to another.
@@ -141,6 +141,16 @@ cut-off streams; failures logged, never failing the request); the user token car
 auth) and `GET /v1/auth/me` (the caller's identity from its token, for integration checks). No
 MCP tools yet: tests use a test-only tool (`caller_tool` fixture in `tests/conftest.py`).
 
+Google Drive (2026-11-27, docs/DRIVE.md): `POST /v1/drive-files/summary` and `/search` (`sid` and
+`file-id` headers) (`features/drive/`), on `features/documents/` (light readers in a child process,
+chunking, embedding, hybrid search); embeddings in the gateway (`LLMGateway.embed`); OpenSearch
+(`datastores/opensearch.py`: the connection; `datastores/tenant_index.py`: `TenantIndex`, the base of
+every index store: site in every document, id, query and mapping, features pass filters only).
+MySQL tables proposed in docs/drive/schema.sql. Integration tests (`tests/integration/`) run
+against a local MySQL (with docs/drive/schema.sql) and OpenSearch when `AI_CORE_TEST_MYSQL_HOST` and
+`AI_CORE_TEST_OPENSEARCH_URL` are set; they are skipped otherwise. The local test page and its
+stack live outside this repository (`vectorstore_poc/testui`).
+
 ## Planned work
 
 Features are migrated by their owners; **Google Drive** comes first. Platform pieces still to
@@ -149,8 +159,9 @@ build, each when the first feature needs it:
 - **governance/access.py**: which channels/files a user can see. Most security-critical code:
   exhaustive tests. Until it exists, a feature checks access in its own service with scoped
   queries and says so in its pull request (see FEATURE_GUIDE.md, section 5).
-- **Redis** (`datastores/redis.py`, `keys.py`, then one-time `jti` in `auth/user_tokens.py`) and
-  **OpenSearch**: with the first feature that needs them (search).
+- **Redis** (`datastores/redis.py`, `keys.py`, then one-time `jti` in `auth/user_tokens.py`): with
+  the first feature that needs it. (OpenSearch exists since the Drive feature; the search feature
+  adds its own index as a `TenantIndex` subclass, `datastores/tenant_index.py`.)
 - **mcp middleware**: tenant AI policy, Redis rate limits and LLM budgets, audit records, kill
   switches.
 - **agent/orchestrator.py**: tool loop with iteration cap and turn deadline, streaming chat

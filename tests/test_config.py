@@ -14,9 +14,27 @@ from pydantic import ValidationError
 from ai_core.config import ApiSettings, env_files
 from tests.conftest import NODE_KEY, public_pem
 
+GOOGLE = {"client_id": "id", "client_secret": "s", "token_encryption_keys": ["k"]}
+
 
 def _key(public_key: str, issuer: str = "streams-node") -> dict[str, str]:
     return {"issuer": issuer, "public_key": public_key}
+
+
+def test_google_dev_tokens_are_allowed_locally() -> None:
+    settings = ApiSettings(environment="local", google={**GOOGLE, "dev_access_token": "t"})
+    assert settings.google is not None and settings.google.dev_override
+
+
+def test_empty_google_dev_tokens_are_unset() -> None:  # `AI_CORE_GOOGLE__DEV_ACCESS_TOKEN=` lines
+    empty = {**GOOGLE, "dev_access_token": "", "dev_refresh_token": " "}
+    settings = ApiSettings(
+        environment="production",
+        user_token_keys={"k1": _key(public_pem(NODE_KEY))},
+        opensearch={"hosts": ["https://search-1:9200"]},
+        google=empty,
+    )
+    assert settings.google is not None and not settings.google.dev_override
 
 
 @pytest.mark.parametrize(
@@ -25,11 +43,19 @@ def _key(public_key: str, issuer: str = "streams-node") -> dict[str, str]:
         pytest.param({"user_token_keys": {}}, id="no-caller-key"),
         pytest.param({"enable_api_docs": True}, id="api-docs"),
         pytest.param({"user_token_max_lifetime_seconds": 300}, id="lifetime-over-60s"),
+        pytest.param({"opensearch": None}, id="no-opensearch"),
+        pytest.param({"google": None}, id="no-google"),
+        pytest.param({"google": {**GOOGLE, "dev_access_token": "t"}}, id="google-dev-access-token"),
+        pytest.param({"google": {**GOOGLE, "dev_refresh_token": "t"}}, id="google-dev-refresh-token"),
     ],
 )
 def test_api_settings_rules_outside_local(overrides: dict, monkeypatch) -> None:
     monkeypatch.delenv("AI_CORE_USER_TOKEN_KEYS")  # dict settings merge with env values
-    valid = {"user_token_keys": {"k1": _key(public_pem(NODE_KEY))}}
+    valid = {
+        "user_token_keys": {"k1": _key(public_pem(NODE_KEY))},
+        "opensearch": {"hosts": ["https://search-1:9200"]},
+        "google": GOOGLE,
+    }
     ApiSettings(environment="production", **valid)  # the baseline is accepted
     with pytest.raises(ValidationError):
         ApiSettings(environment="production", **{**valid, **overrides})

@@ -12,7 +12,7 @@ from typing import Any
 from fastapi import FastAPI
 
 from ai_core.api.errors import register_error_handlers
-from ai_core.api.routes import auth, health
+from ai_core.api.routes import auth, drive, health
 
 
 def create_api_app(*, lifespan: Any = None, enable_docs: bool = False) -> FastAPI:
@@ -26,4 +26,5 @@ def create_api_app(*, lifespan: Any = None, enable_docs: bool = False) -> FastAP
     register_error_handlers(app)
     app.include_router(health.router)
     app.include_router(auth.router)
+    app.include_router(drive.router)
     return app

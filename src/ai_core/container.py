@@ -9,19 +9,27 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import httpx
+
 from ai_core.billing.repository import BillingRepository
 from ai_core.billing.service import BillingRecorder
 from ai_core.config import ApiSettings, LLMSettings
 from ai_core.datastores.mysql import MySQL
+from ai_core.datastores.opensearch import OpenSearch
 from ai_core.llm.choices import load_model_choices
 from ai_core.llm.gateway import LLMGateway
 from ai_core.llm.providers.base import LLMProvider
+
+# Outbound HTTPS to third-party APIs (Google Drive): per attempt, generous for file downloads.
+HTTP_TIMEOUT = httpx.Timeout(60.0, connect=10.0)
 
 
 @dataclass(frozen=True, slots=True)
 class Resources:
     mysql: MySQL
     llm: LLMGateway
+    opensearch: OpenSearch | None  # None only locally, when AI_CORE_OPENSEARCH__... is not set
+    http: httpx.AsyncClient  # outbound HTTPS to third-party APIs (Google Drive); never to user URLs
 
 
 _resources: Resources | None = None
@@ -60,13 +68,21 @@ async def open_resources(settings: ApiSettings) -> Resources:
         load_model_choices(),
         require_providers=settings.environment != "local",
     )
-    _resources = Resources(mysql=mysql, llm=llm)
+    opensearch = None
+    if settings.opensearch is not None:
+        opensearch = OpenSearch(settings.opensearch)
+        await opensearch.check_connection()
+    http = httpx.AsyncClient(timeout=HTTP_TIMEOUT, follow_redirects=False)
+    _resources = Resources(mysql=mysql, llm=llm, opensearch=opensearch, http=http)
     return _resources
 
 
 async def close_resources() -> None:
     global _resources
     if _resources is not None:
+        await _resources.http.aclose()
+        if _resources.opensearch is not None:
+            await _resources.opensearch.close()
         await _resources.llm.close()
         await _resources.mysql.close()
         _resources = None
