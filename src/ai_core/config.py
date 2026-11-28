@@ -113,6 +113,36 @@ class LLMSettings(BaseModel):
     force_model: str | None = None
 
 
+class OpenSearchSettings(BaseModel):
+    """The OpenSearch cluster (vectors and keyword search). The password is a secret: `.env.api`
+    only. Indexes and their tuning are not here: they belong to the features (constants.py)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    hosts: list[str] = Field(min_length=1)  # e.g. ["https://search-1:9200"]
+    username: str | None = None
+    password: SecretStr | None = None
+    verify_certs: bool = True
+    ca_certs: str | None = None  # path to the cluster's CA bundle
+    timeout_seconds: float = Field(default=30, gt=0, le=300)
+    max_retries: int = Field(default=3, ge=0, le=10)
+    # Replicas of each index ai-core creates: at least 1 on a multi-node cluster, 0 on one node.
+    number_of_replicas: int = Field(default=1, ge=0, le=5)
+
+
+class GoogleSettings(BaseModel):
+    """Google Drive. ai-core reads a user's Drive with the refresh token stored when they connected
+    it (by the team that owns the Drive connection), so it needs the same OAuth client and the keys
+    those tokens are encrypted with. All secrets: `.env.api` only."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    client_id: str = Field(min_length=1)
+    client_secret: SecretStr
+    # Fernet keys, newest first: the first encrypts, every one decrypts (key rotation).
+    token_encryption_keys: list[SecretStr] = Field(min_length=1)
+
+
 # Client name of the in-process agent (context.IN_APP_AGENT_CLIENT); no caller may take it.
 _RESERVED_ISSUERS = frozenset({"in-app-agent"})
 
@@ -140,6 +170,11 @@ class ApiSettings(CommonSettings):
     # Language models: AI_CORE_LLM__OPENAI_API_KEY=..., AI_CORE_LLM__FORCE_MODEL=...
     llm: LLMSettings = LLMSettings()
 
+    # Both required outside local (Google Drive needs them):
+    # AI_CORE_OPENSEARCH__HOSTS='["https://search-1:9200"]', AI_CORE_GOOGLE__CLIENT_ID=...
+    opensearch: OpenSearchSettings | None = None
+    google: GoogleSettings | None = None
+
     @field_validator("mysql")
     @classmethod
     def _database_names(cls, databases: dict[str, MySQLDatabase]) -> dict[str, MySQLDatabase]:
@@ -162,6 +197,8 @@ class ApiSettings(CommonSettings):
                 raise ValueError("AI_CORE_ENABLE_API_DOCS is only allowed when AI_CORE_ENVIRONMENT=local")
             if not self.user_token_keys:
                 raise ValueError("AI_CORE_USER_TOKEN_KEYS must be set outside local")
+            if self.opensearch is None or self.google is None:
+                raise ValueError("AI_CORE_OPENSEARCH__... and AI_CORE_GOOGLE__... must be set outside local")
         return self
 
 

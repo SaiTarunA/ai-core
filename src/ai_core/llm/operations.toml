@@ -24,6 +24,17 @@ max_output_tokens = 1000
 effort = "low"
 web_search = false
 
-# Operations are added here as features are migrated, e.g.:
-# [operations.drive_answer]
-# max_output_tokens = 1500
+# Operations are added here as features are migrated.
+
+# Embeds document chunks and search questions (features/documents). Changing the model changes the
+# vectors: it also needs a new index (documents constants.INDEX_NAME) and re-indexing, which the
+# api process enforces at startup. FORCE_MODEL never applies to embedding operations.
+[operations.document_embedding]
+model = "text-embedding-3-small"
+
+# Summary of a Google Drive file (features/drive), also each part's summary for long files.
+# gpt-6-luna: as accurate as gpt-6-sol for summaries, faster and far cheaper. A summary extracts;
+# it needs no reasoning.
+[operations.drive_summary]
+model = "gpt-6-luna"
+max_output_tokens = 1500

@@ -81,10 +81,6 @@ class _Database:
     replicas: tuple[_Host, ...]
 
 
-class _SentWriteFailed(Exception):
-    """Internal: a write failed after it may have reached the server; never retry it."""
-
-
 class MySQL:
     """All MySQL databases one process uses. Create once at startup; close at shutdown."""
 

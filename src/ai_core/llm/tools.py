@@ -1,8 +1,8 @@
 """Tools the model can call, defined once as a Pydantic model and sent in each provider's format.
 
-Ported from the existing projects' `app/ai/tools.py`: the schema is derived from the model, in
-"strict" form (every property required, optional ones nullable, no extra properties, at every
-level), so what the model is told and what we validate can never drift apart.
+The schema is derived from the model, in "strict" form (every property required, optional ones
+nullable, no extra properties, at every level), so what the model is told and what we validate can
+never drift apart.
 """
 
 from __future__ import annotations

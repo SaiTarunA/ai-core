@@ -9,6 +9,8 @@ feature end to end (queries, permissions, model calls, REST routes, streaming, t
 - Rules for contributors and coding agents: [`AGENTS.md`](AGENTS.md)
 - Architecture and decisions: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
 - How a service (v1: the Node backend) authenticates to ai-core: [`docs/USER_TOKENS.md`](docs/USER_TOKENS.md)
+- Google Drive files in chats (summary, custom prompt): [`docs/DRIVE.md`](docs/DRIVE.md); the
+  frontend contract: [`docs/drive/FRONTEND_API.md`](docs/drive/FRONTEND_API.md)
 
 ## Setup
 
@@ -51,3 +53,5 @@ seconds.
 | Which model each operation uses, limits, effort, web search | `src/ai_core/llm/operations.toml` (committed, reviewed) |
 | Models and prices | `src/ai_core/llm/catalog.py` |
 | Emergency: one model for everything | `AI_CORE_LLM__FORCE_MODEL` in `.env.api` |
+| OpenSearch, Google Drive (required outside local) | `AI_CORE_OPENSEARCH__...`, `AI_CORE_GOOGLE__...` in `.env.api` |
+| Document reading, chunking and search tuning; Drive limits | `src/ai_core/features/documents/constants.py`, `src/ai_core/features/drive/constants.py` |

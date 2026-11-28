@@ -140,6 +140,15 @@ cut-off streams; failures logged, never failing the request); the user token car
 auth) and `GET /v1/auth/me` (the caller's identity from its token, for integration checks). No
 MCP tools yet: tests use a test-only tool (`caller_tool` fixture in `tests/conftest.py`).
 
+Google Drive (2026-11-27, docs/DRIVE.md): `POST /v1/drive-files/summary` and `/search` (`sid`, and
+`file-id` or `file-link` headers) (`features/drive/`), on `features/documents/` (light readers in a child process,
+chunking, embedding, hybrid search); embeddings in the gateway (`LLMGateway.embed`); OpenSearch
+(`datastores/opensearch.py`: site in every document, id and query, features pass filters only).
+MySQL tables proposed in docs/drive/schema.sql. Integration tests (`tests/integration/`) run
+against a local MySQL (with docs/drive/schema.sql) and OpenSearch when `AI_CORE_TEST_MYSQL_HOST` and
+`AI_CORE_TEST_OPENSEARCH_URL` are set; they are skipped otherwise. The local test page and its
+stack live outside this repository (`vectorstore_poc/testui`).
+
 ## Planned work
 
 Features are migrated by their owners; **Google Drive** comes first. Platform pieces still to
@@ -148,8 +157,9 @@ build, each when the first feature needs it:
 - **governance/access.py**: which channels/files a user can see. Most security-critical code:
   exhaustive tests. Until it exists, a feature checks access in its own service with scoped
   queries and says so in its pull request (see FEATURE_GUIDE.md, section 5).
-- **Redis** (`datastores/redis.py`, `keys.py`, then one-time `jti` in `auth/user_tokens.py`) and
-  **OpenSearch**: with the first feature that needs them (search).
+- **Redis** (`datastores/redis.py`, `keys.py`, then one-time `jti` in `auth/user_tokens.py`): with
+  the first feature that needs it. (OpenSearch exists since the Drive feature; the search feature
+  adds its own index through `datastores/opensearch.py`.)
 - **mcp middleware**: tenant AI policy, Redis rate limits and LLM budgets, audit records, kill
   switches.
 - **agent/orchestrator.py**: tool loop with iteration cap and turn deadline, streaming chat

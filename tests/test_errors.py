@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-from ai_core.errors import NotFoundError, RateLimitedError
+from ai_core.errors import NotFoundError, UpstreamUnavailableError
 
 
 def test_error_payload() -> None:
-    payload = RateLimitedError().to_dict()
-    assert payload["code"] == "rate_limited" and payload["retryable"] is True and "hint" in payload
+    payload = UpstreamUnavailableError().to_dict()
+    assert payload["code"] == "upstream_unavailable" and payload["retryable"] is True and "hint" in payload
 
 
 def test_custom_message_and_hint() -> None:
