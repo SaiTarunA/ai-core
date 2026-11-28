@@ -113,11 +113,27 @@ class AnthropicProvider:
         log.error("anthropic has no embedding models", extra={"fields": {"model": model.key}})
         raise LLMError()
 
+    async def create_conversation(self, metadata: dict[str, str]) -> str:
+        """Anthropic keeps no conversations: an operation using one needs an OpenAI model."""
+        log.error("anthropic keeps no conversations")
+        raise LLMError()
+
+    async def conversation_metadata(self, conversation_id: str) -> dict[str, str] | None:
+        log.error("anthropic keeps no conversations")
+        raise LLMError()
+
+    async def add_conversation_items(self, conversation_id: str, messages: Sequence[Message]) -> None:
+        log.error("anthropic keeps no conversations")
+        raise LLMError()
+
     async def close(self) -> None:
         await self._client.close()
 
 
 def request_kwargs(request: ProviderRequest) -> dict[str, Any]:
+    if request.conversation_id:  # never silently answer without the conversation's history
+        log.error("anthropic keeps no conversations", extra={"fields": {"model": request.model.key}})
+        raise LLMError()
     model = request.model
     kwargs: dict[str, Any] = {
         "model": model.key,

@@ -40,3 +40,5 @@ async def lifespan(app: Any) -> AsyncGenerator[None, None]:
 
 
 app = create_api_app(lifespan=lifespan, enable_docs=settings.enable_api_docs)
+
+# uv run uvicorn ai_core.entrypoints.api:app --host 127.0.0.1 --port 8000 --reload

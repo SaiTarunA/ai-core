@@ -144,6 +144,21 @@ class GoogleSettings(BaseModel):
     client_secret: SecretStr
     token_encryption_keys: list[SecretStr] = Field(min_length=1)
 
+    # LOCAL ONLY (refused elsewhere): one Google account for EVERY caller, instead of each user's
+    # stored connection, to try Drive without the connection table. An access token is used as is
+    # (Google expires it after about an hour); a refresh token needs the real client_secret.
+    dev_access_token: SecretStr | None = None
+    dev_refresh_token: SecretStr | None = None
+
+    @field_validator("dev_access_token", "dev_refresh_token", mode="before")
+    @classmethod
+    def _empty_is_unset(cls, value: object) -> object:
+        return None if isinstance(value, str) and not value.strip() else value
+
+    @property
+    def dev_override(self) -> bool:
+        return self.dev_access_token is not None or self.dev_refresh_token is not None
+
 
 # Client name of the in-process agent (context.IN_APP_AGENT_CLIENT); no caller may take it.
 _RESERVED_ISSUERS = frozenset({"in-app-agent"})
@@ -223,6 +238,10 @@ class ApiSettings(CommonSettings):
             if missing:
                 raise ValueError(
                     f"{' and '.join(missing)} must be set outside local (Google Drive needs them)"
+                )
+            if self.google is not None and self.google.dev_override:
+                raise ValueError(
+                    "AI_CORE_GOOGLE__DEV_..._TOKEN is only allowed when AI_CORE_ENVIRONMENT=local"
                 )
         return self
 

@@ -241,9 +241,29 @@ def _ms(started: float) -> float:
     return round((time.perf_counter() - started) * 1000, 1)
 
 
+# What common MySQL error numbers mean, for the logs (MySQL's own message is never logged).
+_MYSQL_ERRORS = {
+    1045: "access_denied",
+    1049: "unknown_database",
+    1054: "unknown_column",
+    1062: "duplicate_key",
+    1064: "sql_syntax",
+    1142: "table_access_denied",
+    1146: "table_missing",
+    1205: "lock_wait_timeout",
+    1213: "deadlock",
+    2003: "cannot_connect",
+    2006: "server_gone",
+    2013: "connection_lost",
+}
+
+
 def _describe(exc: BaseException | None) -> dict[str, Any]:
-    """Loggable facts about an error: its type and MySQL error number. Never its message,
-    which can contain values from the query."""
+    """Loggable facts about an error: its type and MySQL error number (and what it means). Never
+    its message, which can contain values from the query."""
     orig = getattr(exc, "orig", None)
     code = orig.args[0] if orig is not None and orig.args and isinstance(orig.args[0], int) else None
-    return {"error": type(exc).__name__ if exc else None, "mysql_errno": code}
+    fields: dict[str, Any] = {"error": type(exc).__name__ if exc else None, "mysql_errno": code}
+    if code in _MYSQL_ERRORS:
+        fields["mysql_error"] = _MYSQL_ERRORS[code]
+    return fields

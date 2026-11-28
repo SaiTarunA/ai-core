@@ -4,6 +4,7 @@ No provider SDK type ever leaves `llm/providers/`. A conversation is a list of `
 the system prompt is passed separately. An assistant `Message` may carry `provider_state`:
 the provider's own content (for Anthropic, including thinking blocks), replayed unchanged
 when the next request goes to the same provider and model, and ignored otherwise.
+A `Conversation` is the exception: history kept by the provider (OpenAI only; Luna chat).
 """
 
 from __future__ import annotations
@@ -48,6 +49,16 @@ class Message:
     @classmethod
     def tool_result(cls, tool_call_id: str, text: str, *, is_error: bool = False) -> Message:
         return cls("tool_result", text, tool_call_id=tool_call_id, is_error=is_error)
+
+
+@dataclass(frozen=True, slots=True)
+class Conversation:
+    """A conversation whose history the provider keeps (OpenAI Conversations API), opened by
+    `LLMGateway.open_conversation` for the caller: only that call creates one or checks that an
+    existing one belongs to the caller, so features never build one from a request's id."""
+
+    id: str
+    provider: str
 
 
 @dataclass(frozen=True, slots=True)

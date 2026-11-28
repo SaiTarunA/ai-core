@@ -22,16 +22,23 @@ caller's token; that the SQL uses it correctly is for review and the isolation t
 
 from __future__ import annotations
 
+import logging
 import re
-from collections.abc import Mapping
+from collections.abc import Awaitable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any
+from typing import Any, TypeVar
 
 from ai_core.context import RequestContext
 from ai_core.datastores.mysql import ExecuteResult, MySQL
 
+log = logging.getLogger("ai_core.datastores.repository")
+
+T = TypeVar("T")
+
 RESERVED_PARAMS = frozenset({"site_id", "archive_id", "agent_id"})
+# The tables a statement reads or writes, for logs: names from our own SQL, never values.
+_TABLES = re.compile(r"\b(?:FROM|JOIN|INTO|UPDATE)\s+`?([A-Za-z_][\w.]*)`?", re.IGNORECASE)
 _PLACEHOLDER = re.compile(r"(?<![:\w]):([A-Za-z_]\w*)")
 # String literals and comments, removed before looking for placeholders: a `:site_id` there
 # does not filter anything.
@@ -60,10 +67,13 @@ class Query:
     scope: Scope = Scope.SITE
     unscoped_reason: str = ""
     placeholders: frozenset[str] = field(init=False)
+    tables: tuple[str, ...] = field(init=False)  # for logs: which tables a failed query touched
 
     def __post_init__(self) -> None:
-        names = frozenset(_PLACEHOLDER.findall(_LITERALS_AND_COMMENTS.sub(" ", self.sql)))
+        bare_sql = _LITERALS_AND_COMMENTS.sub(" ", self.sql)
+        names = frozenset(_PLACEHOLDER.findall(bare_sql))
         object.__setattr__(self, "placeholders", names)
+        object.__setattr__(self, "tables", tuple(dict.fromkeys(_TABLES.findall(self.sql))))
         if self.scope is Scope.SITE and "site_id" not in names:
             raise ValueError("A site-scoped query must filter on :site_id.")
         if self.scope is Scope.USER and "archive_id" not in names:
@@ -83,8 +93,11 @@ class TenantRepository:
     async def _fetch_all(
         self, ctx: RequestContext, query: Query, /, *, from_primary: bool = False, **params: Any
     ) -> list[dict[str, Any]]:
-        return await self._mysql.fetch_all(
-            query.database, query.sql, _bind(ctx, query, params), from_primary=from_primary
+        return await _logged(
+            query,
+            self._mysql.fetch_all(
+                query.database, query.sql, _bind(ctx, query, params), from_primary=from_primary
+            ),
         )
 
     async def _fetch_one(
@@ -95,7 +108,27 @@ class TenantRepository:
         return rows[0] if rows else None
 
     async def _execute(self, ctx: RequestContext, query: Query, /, **params: Any) -> ExecuteResult:
-        return await self._mysql.execute(query.database, query.sql, _bind(ctx, query, params))
+        return await _logged(query, self._mysql.execute(query.database, query.sql, _bind(ctx, query, params)))
+
+
+async def _logged(query: Query, call: Awaitable[T]) -> T:
+    """Runs the query; on failure, logs which database and tables it was for (the MySQL layer logs
+    the error number, never values), then raises the same error."""
+    try:
+        return await call
+    except Exception as exc:
+        log.error(
+            "repository query failed",
+            extra={
+                "fields": {
+                    "database": query.database,
+                    "tables": ",".join(query.tables) or "-",
+                    "scope": query.scope.value,
+                    "error": type(exc).__name__,
+                }
+            },
+        )
+        raise
 
 
 def _bind(ctx: RequestContext, query: Query, params: Mapping[str, Any]) -> dict[str, Any]:

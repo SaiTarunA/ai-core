@@ -32,6 +32,28 @@ web_search = false
 [operations.document_embedding]
 model = "text-embedding-3-small"
 
+# Luna chat (features/luna_chat), migrated with the existing project's settings. These three need an
+# OpenAI model: the conversation history is kept in OpenAI's Conversations API (ARCHITECTURE §14).
+# Which of the three below handles a message: the model must call one tool. No reasoning.
+[operations.intent_detection]
+model = "gpt-6-luna"
+max_output_tokens = 3000
+effort = "none"
+
+# Drafts or polishes a message for the user to send.
+[operations.upgrade_user_chat]
+model = "gpt-6-luna"
+max_output_tokens = 3000
+effort = "none"
+
+# Answers the user's question. Web search: needed for current facts (sends model-written queries,
+# drawn from the user's message, to the provider's search).
+[operations.general_query]
+model = "gpt-6-luna"
+max_output_tokens = 6000
+effort = "low"
+web_search = true
+
 # Summary of a Google Drive file (features/drive), also each part's summary for long files.
 # gpt-6-luna: as accurate as gpt-6-sol for summaries, faster and far cheaper. A summary extracts;
 # it needs no reasoning.

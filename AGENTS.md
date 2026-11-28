@@ -141,8 +141,8 @@ cut-off streams; failures logged, never failing the request); the user token car
 auth) and `GET /v1/auth/me` (the caller's identity from its token, for integration checks). No
 MCP tools yet: tests use a test-only tool (`caller_tool` fixture in `tests/conftest.py`).
 
-Google Drive (2026-11-27, docs/DRIVE.md): `POST /v1/drive-files/summary` and `/search` (`sid`, and
-`file-id` or `file-link` headers) (`features/drive/`), on `features/documents/` (light readers in a child process,
+Google Drive (2026-11-27, docs/DRIVE.md): file summary and search (`features/drive/`), reached
+only through the Luna session endpoint since 2026-11-28 (below; `/v1/drive-files/*` removed), on `features/documents/` (light readers in a child process,
 chunking, embedding, hybrid search); embeddings in the gateway (`LLMGateway.embed`); OpenSearch
 (`datastores/opensearch.py`: the connection; `datastores/tenant_index.py`: `TenantIndex`, the base of
 every index store: site in every document, id, query and mapping, features pass filters only).
@@ -150,6 +150,15 @@ MySQL tables proposed in docs/drive/schema.sql. Integration tests (`tests/integr
 against a local MySQL (with docs/drive/schema.sql) and OpenSearch when `AI_CORE_TEST_MYSQL_HOST` and
 `AI_CORE_TEST_OPENSEARCH_URL` are set; they are skipped otherwise. The local test page and its
 stack live outside this repository (`vectorstore_poc/testui`).
+
+Luna chat (2026-11-28): `POST /v1/luna_sessions/send_message` (`features/luna_chat/`, contract
+docs/drive/FRONTEND_API.md), the only Luna endpoint: a function named by `reqtype` runs directly,
+otherwise intent detection picks one: a drafted message (`upgrade_user_chat`), an answer with web
+search (`general_query`), an out-of-scope reply, or, when the session sends a Drive file
+(`sid` + `params`), `drive_file_summary` / `drive_file_search`. New functions: one handler and one
+`_FUNCTIONS` entry in its service. Instructions copied verbatim in `prompts.py` (no
+database). History in OpenAI's Conversations API, an exception recorded in ARCHITECTURE §14
+(`LLMGateway.open_conversation` checks a request's conversation id belongs to the caller).
 
 ## Planned work
 

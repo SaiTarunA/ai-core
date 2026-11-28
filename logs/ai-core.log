@@ -1,0 +1,60 @@
+2026-11-28 19:48:38,889 - pid:875132 - INFO - [uvicorn.error:103]._serve() - Started server process [875132]
+2026-11-28 19:48:38,889 - pid:875132 - INFO - [uvicorn.error:48].startup() - Waiting for application startup.
+2026-11-28 19:48:38,890 - pid:875132 - INFO - [ai_core.api:28].lifespan() - api process starting | environment=local
+2026-11-28 19:48:38,917 - pid:875132 - INFO - [ai_core.datastores.mysql:127]._check_host() - mysql host reachable | database=drive_local role=primary host=127.0.0.1
+2026-11-28 19:48:38,919 - pid:875132 - INFO - [ai_core.datastores.mysql:127]._check_host() - mysql host reachable | database=drive_local role=replica host=127.0.0.1
+2026-11-28 19:48:39,026 - pid:875132 - INFO - [ai_core.datastores.mysql:127]._check_host() - mysql host reachable | database=streams role=primary host=192.168.1.5
+2026-11-28 19:48:39,037 - pid:875132 - INFO - [ai_core.datastores.mysql:127]._check_host() - mysql host reachable | database=streams role=replica host=192.168.1.5
+2026-11-28 19:48:39,432 - pid:875132 - INFO - [opensearch:258].log_request_success() - HEAD https://127.0.0.1:9200/ [status:200 request:0.012s]
+2026-11-28 19:48:39,432 - pid:875132 - INFO - [ai_core.datastores.opensearch:70].check_connection() - opensearch reachable
+2026-11-28 19:48:39,451 - pid:875132 - INFO - [opensearch:258].log_request_success() - GET https://127.0.0.1:9200/ai-documents-v1 [status:200 request:0.003s]
+2026-11-28 19:48:39,596 - pid:875132 - INFO - [opensearch:258].log_request_success() - PUT https://127.0.0.1:9200/_search/pipeline/ai-documents-v1-hybrid [status:200 request:0.145s]
+2026-11-28 19:48:39,597 - pid:875132 - INFO - [uvicorn.error:62].startup() - Application startup complete.
+2026-11-28 19:48:41,305 - pid:875132 - INFO - [uvicorn.error:282].shutdown() - Shutting down
+2026-11-28 19:48:41,405 - pid:875132 - INFO - [uvicorn.error:67].shutdown() - Waiting for application shutdown.
+2026-11-28 19:48:41,434 - pid:875132 - INFO - [ai_core.api:38].lifespan() - api process stopped
+2026-11-28 19:48:42,470 - pid:875183 - INFO - [uvicorn.error:103]._serve() - Started server process [875183]
+2026-11-28 19:48:42,471 - pid:875183 - INFO - [uvicorn.error:48].startup() - Waiting for application startup.
+2026-11-28 19:48:42,471 - pid:875183 - INFO - [ai_core.api:28].lifespan() - api process starting | environment=local
+2026-11-28 19:48:42,508 - pid:875183 - INFO - [ai_core.datastores.mysql:127]._check_host() - mysql host reachable | database=drive_local role=primary host=127.0.0.1
+2026-11-28 19:48:42,509 - pid:875183 - INFO - [ai_core.datastores.mysql:127]._check_host() - mysql host reachable | database=drive_local role=replica host=127.0.0.1
+2026-11-28 19:48:42,511 - pid:875183 - INFO - [ai_core.datastores.mysql:127]._check_host() - mysql host reachable | database=streams role=replica host=192.168.1.5
+2026-11-28 19:48:42,511 - pid:875183 - INFO - [ai_core.datastores.mysql:127]._check_host() - mysql host reachable | database=streams role=primary host=192.168.1.5
+2026-11-28 19:48:42,908 - pid:875183 - INFO - [opensearch:258].log_request_success() - HEAD https://127.0.0.1:9200/ [status:200 request:0.009s]
+2026-11-28 19:48:42,908 - pid:875183 - INFO - [ai_core.datastores.opensearch:70].check_connection() - opensearch reachable
+2026-11-28 19:48:42,927 - pid:875183 - INFO - [opensearch:258].log_request_success() - GET https://127.0.0.1:9200/ai-documents-v1 [status:200 request:0.002s]
+2026-11-28 19:48:43,041 - pid:875183 - INFO - [opensearch:258].log_request_success() - PUT https://127.0.0.1:9200/_search/pipeline/ai-documents-v1-hybrid [status:200 request:0.114s]
+2026-11-28 19:48:43,041 - pid:875183 - INFO - [uvicorn.error:62].startup() - Application startup complete.
+2026-11-28 19:48:45,348 - pid:875183 - INFO - [uvicorn.error:282].shutdown() - Shutting down
+2026-11-28 19:48:45,450 - pid:875183 - INFO - [uvicorn.error:67].shutdown() - Waiting for application shutdown.
+2026-11-28 19:48:45,480 - pid:875183 - INFO - [ai_core.api:38].lifespan() - api process stopped
+2026-11-28 19:48:46,499 - pid:875207 - INFO - [uvicorn.error:103]._serve() - Started server process [875207]
+2026-11-28 19:48:46,499 - pid:875207 - INFO - [uvicorn.error:48].startup() - Waiting for application startup.
+2026-11-28 19:48:46,500 - pid:875207 - INFO - [ai_core.api:28].lifespan() - api process starting | environment=local
+2026-11-28 19:48:46,534 - pid:875207 - INFO - [ai_core.datastores.mysql:127]._check_host() - mysql host reachable | database=drive_local role=primary host=127.0.0.1
+2026-11-28 19:48:46,536 - pid:875207 - INFO - [ai_core.datastores.mysql:127]._check_host() - mysql host reachable | database=streams role=primary host=192.168.1.5
+2026-11-28 19:48:46,541 - pid:875207 - INFO - [ai_core.datastores.mysql:127]._check_host() - mysql host reachable | database=streams role=replica host=192.168.1.5
+2026-11-28 19:48:46,543 - pid:875207 - INFO - [ai_core.datastores.mysql:127]._check_host() - mysql host reachable | database=drive_local role=replica host=127.0.0.1
+2026-11-28 19:48:47,073 - pid:875207 - INFO - [opensearch:258].log_request_success() - HEAD https://127.0.0.1:9200/ [status:200 request:0.009s]
+2026-11-28 19:48:47,073 - pid:875207 - INFO - [ai_core.datastores.opensearch:70].check_connection() - opensearch reachable
+2026-11-28 19:48:47,090 - pid:875207 - INFO - [opensearch:258].log_request_success() - GET https://127.0.0.1:9200/ai-documents-v1 [status:200 request:0.002s]
+2026-11-28 19:48:47,211 - pid:875207 - INFO - [opensearch:258].log_request_success() - PUT https://127.0.0.1:9200/_search/pipeline/ai-documents-v1-hybrid [status:200 request:0.121s]
+2026-11-28 19:48:47,212 - pid:875207 - INFO - [uvicorn.error:62].startup() - Application startup complete.
+2026-11-28 19:48:47,212 - pid:875207 - INFO - [uvicorn.error:282].shutdown() - Shutting down
+2026-11-28 19:48:47,312 - pid:875207 - INFO - [uvicorn.error:67].shutdown() - Waiting for application shutdown.
+2026-11-28 19:48:47,342 - pid:875207 - INFO - [ai_core.api:38].lifespan() - api process stopped
+2026-11-28 19:51:07,954 - pid:875840 - INFO - [uvicorn.error:103]._serve() - Started server process [875840]
+2026-11-28 19:51:07,954 - pid:875840 - INFO - [uvicorn.error:48].startup() - Waiting for application startup.
+2026-11-28 19:51:07,955 - pid:875840 - INFO - [ai_core.api:28].lifespan() - api process starting | environment=local
+2026-11-28 19:51:07,981 - pid:875840 - INFO - [ai_core.datastores.mysql:127]._check_host() - mysql host reachable | database=drive_local role=primary host=127.0.0.1
+2026-11-28 19:51:07,982 - pid:875840 - INFO - [ai_core.datastores.mysql:127]._check_host() - mysql host reachable | database=drive_local role=replica host=127.0.0.1
+2026-11-28 19:51:08,048 - pid:875840 - INFO - [ai_core.datastores.mysql:127]._check_host() - mysql host reachable | database=streams role=replica host=192.168.1.5
+2026-11-28 19:51:08,048 - pid:875840 - INFO - [ai_core.datastores.mysql:127]._check_host() - mysql host reachable | database=streams role=primary host=192.168.1.5
+2026-11-28 19:51:08,425 - pid:875840 - INFO - [opensearch:258].log_request_success() - HEAD https://127.0.0.1:9200/ [status:200 request:0.008s]
+2026-11-28 19:51:08,425 - pid:875840 - INFO - [ai_core.datastores.opensearch:70].check_connection() - opensearch reachable
+2026-11-28 19:51:08,441 - pid:875840 - INFO - [opensearch:258].log_request_success() - GET https://127.0.0.1:9200/ai-documents-v1 [status:200 request:0.002s]
+2026-11-28 19:51:08,557 - pid:875840 - INFO - [opensearch:258].log_request_success() - PUT https://127.0.0.1:9200/_search/pipeline/ai-documents-v1-hybrid [status:200 request:0.115s]
+2026-11-28 19:51:08,557 - pid:875840 - INFO - [uvicorn.error:62].startup() - Application startup complete.
+2026-11-28 19:52:03,218 - pid:875840 - INFO - [uvicorn.error:282].shutdown() - Shutting down
+2026-11-28 19:52:03,319 - pid:875840 - INFO - [uvicorn.error:67].shutdown() - Waiting for application shutdown.
+2026-11-28 19:52:03,350 - pid:875840 - INFO - [ai_core.api:38].lifespan() - api process stopped

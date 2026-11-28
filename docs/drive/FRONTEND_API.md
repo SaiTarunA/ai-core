@@ -1,93 +1,88 @@
-# Document chat and summary API
+# Luna session API
 
-Two endpoints for a Google Drive file shared in a chat: **summary** and **ask a question**.
+One endpoint for every Luna message in a chat's Luna session, including messages about a Google
+Drive file shared in the chat (its **summary** and **search**). It replaced
+`/v1/drive-files/summary` and `/search` on 2026-11-28.
 
 ## Basics
 
 - **Base URL:** `{AI_CORE_URL}` (one per environment)
 - **Auth:** every request sends `Authorization: Bearer <user token>`. The site and the user come
   from the token. A token is valid for at most 60 seconds: use a fresh one for each request.
-- **Headers** (both endpoints):
+- **Timeout:** most messages answer in seconds; the first summary or search of a large new or
+  changed file can take up to 2 minutes. Set the client timeout to at least 150 seconds.
 
-  | Header | Required | Value |
-  |---|---|---|
-  | `Authorization` | Yes | `Bearer <user token>` |
-  | `sid` | Yes | The Streams chat id, an integer greater than 0 |
-  | `file-id` | One of these two | The Google Drive file id, e.g. from the Google Picker (`doc.id`) |
-  | `file-link` | One of these two | The file's link, e.g. `https://docs.google.com/document/d/<id>/edit` or `https://drive.google.com/file/d/<id>/view` (any file type) |
-
-- **Timeout:** the response comes once the file is processed. Most requests answer in seconds; the
-  first request for a large new or changed file can take up to 2 minutes. Set the client timeout to
-  at least 150 seconds.
-
-## 1. Summary
+## 1. Send a message
 
 ```
-POST /v1/drive-files/summary
+POST /v1/luna_sessions/send_message
 Authorization: Bearer <user token>
-sid: 42
-file-link: https://docs.google.com/document/d/1aBcD_efGhIjKlMn/edit
-```
-
-No body. Response `200`:
-
-```json
-{
-  "status": 200,
-  "site_id": "1001",
-  "sid": 42,
-  "file_id": "1aBcD_efGhIjKlMn",
-  "summary": "## Q3 plan\n\nThe plan sets three goals...\n\n- Launch X by Sept\n- Hire 4"
-}
-```
-
-- `status`: the HTTP status code.
-- `site_id`: the user's site, from the token.
-- `sid`: the chat id from the `sid` header.
-- `file_id`: the file id, from `file-id` or taken from `file-link`.
-- `summary`: the file's summary, in Markdown.
-
-## 2. Ask a question
-
-```
-POST /v1/drive-files/search
-Authorization: Bearer <user token>
-sid: 42
-file-link: https://docs.google.com/document/d/1aBcD_efGhIjKlMn/edit
 Content-Type: application/json
 
-{"query": "What is the travel budget?"}
+{
+  "user_query": "What is this?",
+  "conversation_id": "conv_6a1f…",
+  "reqtype": "drive_file_summary",
+  "sid": 42,
+  "params": {
+    "file_id": "1aBcD_efGhIjKlMn",
+    "file_link": "https://docs.google.com/document/d/1aBcD_efGhIjKlMn/edit",
+    "file_name": "Q3 plan"
+  }
+}
 ```
 
-- `query`: required, 1 to 4,000 characters, not blank.
+| Field | Required | Value |
+|---|---|---|
+| `user_query` | Yes | The user's message, at least 1 character |
+| `conversation_id` | No | The `conversation_id` of the session's previous reply. Absent on the session's first message |
+| `reqtype` | No | Run this directly, without intent detection (below). Unknown values: intent detection |
+| `sid` | With a file | The Streams chat id (integer > 0). The user must be a member |
+| `params.file_id` / `params.file_link` | With a file: one of them, or both naming the same file | Google's file id (Picker `doc.id`), or the file's Docs or Drive link |
+| `params.file_name` | No | The file's name, as shown (up to 255 characters) |
 
-Response `200`: the 2 passages of the file that best match the question, best first. They are the
-file's own text, not a generated answer.
+**Session.** One session per chat. The reply's `conversation_id` carries the history: send it back
+with every following message. A session about a Drive file sends `sid` and `params` with **every**
+message, so Luna knows the file (for follow-ups like "what does it say about pricing?"). Another
+file in the same session: send its `params` with the same `conversation_id`.
+
+**`reqtype`** (when the app already knows what the user wants):
+
+| `reqtype` | Needs | Does |
+|---|---|---|
+| `drive_file_summary` | `sid` and a file | "What is this?": the file's summary |
+| `drive_file_search` | `sid` and a file | A question about the file: its best-matching passages |
+| `upgrade_user_chat` | | Draft or polish a message to send |
+| `general_query` | | Answer a question |
+
+Without `reqtype`, Luna picks one of these itself (the Drive ones only when a file is sent), or
+answers `out_of_scope`.
+
+Response `200`:
 
 ```json
 {
   "status": 200,
-  "site_id": "1001",
-  "sid": 42,
+  "type": "drive_file_summary",
+  "message": "## Q3 plan\n\nThe plan sets three goals...",
+  "conversation_id": "conv_6a1f…",
+  "citations": [],
   "file_id": "1aBcD_efGhIjKlMn",
-  "chunks": [
-    {
-      "rank": 1,
-      "text": "Travel budget: $40k for Q3.",
-      "score": 0.92
-    }
-  ]
+  "chunks": []
 }
 ```
 
-`status`, `site_id`, `sid` and `file_id` are as in the summary. Each item of `chunks`:
+- `type`: `chat_formatter` (a message drafted for the user to send), `general_reply`, `out_of_scope`,
+  `drive_file_summary` or `drive_file_search`.
+- `message`: the reply, in Markdown. For `drive_file_search`: the matching passages (the file's own
+  text, not a generated answer), best first.
+- `conversation_id`: send it with the next message (absent only if no history could be kept).
+- `citations`: web sources of a `general_reply` (`url`, `title`).
+- `file_id`: the file answered about (`drive_file_*`).
+- `chunks`: `drive_file_search` only: `rank` (1 = best), `text` (word for word from the file: show
+  as plain text), `pages` (PDF pages or slides; may be empty).
 
-- `rank`: its position, 1 = the best match.
-- `text`: the passage, word for word from the file. Show it as plain text.
-- `score`: how well it matches, used to order the chunks (higher is better). Not a percentage: don't
-  show it.
-
-## 3. Errors
+## 2. Errors
 
 Every error has the same shape:
 
@@ -103,27 +98,22 @@ Every error has the same shape:
 }
 ```
 
-- `status`: the HTTP status code.
-- `error.code`: what went wrong (table below). Use it to decide what to show.
-- `error.message`: a plain-English description.
-- `error.retryable`: `true` if the same request may work later.
-- `error.hint`: what the user can do, when there is something (optional).
-
 | Status | `code` | Meaning |
 |---|---|---|
 | 401 | `unauthenticated` | Missing, invalid or expired token |
 | 403 | `connection_required` | The user has not connected Google Drive, or the connection expired |
 | 403 | `permission_denied` | The file's owner has disabled downloads |
-| 404 | `not_found` | Chat or file not found, or the user has no access to it |
+| 404 | `not_found` | Chat or file not found or not accessible, or a `conversation_id` that is not this user's |
 | 413 | `file_too_large` | File is over 256 MB |
 | 415 | `unsupported_file_type` | File type not supported |
 | 422 | `unreadable_document` | File is corrupt, password-protected or a scan with no text |
-| 422 | `invalid_input` | Invalid request: blank or too long `query`; missing or bad `sid`; neither `file-id` nor `file-link`; a link that is not a Drive file (e.g. a folder); or `file-id` and `file-link` naming different files |
+| 422 | `invalid_input` | Invalid request: empty `user_query`; bad `conversation_id`, `reqtype`, `sid`, `file_id` or link; a Drive `reqtype` without `sid` and a file; `file_id` and `file_link` naming different files |
+| 422 | `invalid_input` ("Too much Text found") | The message is longer than the model accepts |
 | 500 | `internal_error` | Unexpected error |
-| 503 | `upstream_unavailable` | Google or the AI service is busy; try again later (`retryable`) |
+| 503 | `upstream_unavailable` | Google or the AI service is busy, or Drive is not configured; try again later |
 | 504 | `processing_timeout` | The file took over 2 minutes to process; try again in a minute (`retryable`) |
 
-## 4. Supported files
+## 3. Supported files
 
 PDF, Word (.docx), Excel (.xlsx), PowerPoint (.pptx), CSV, TXT, Markdown, HTML, Google Docs, Sheets
 and Slides. Up to 256 MB. Scanned PDFs and images are not supported.

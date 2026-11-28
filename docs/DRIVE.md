@@ -14,11 +14,13 @@ shared in, until its content changes.
 
 Full contract, with examples: docs/drive/FRONTEND_API.md. In short:
 
-- `POST /v1/drive-files/summary` and `/v1/drive-files/search` (body `{"query": "..."}`), with the
-  user token (`Authorization: Bearer <user JWT>`, docs/USER_TOKENS.md) and the ids in headers.
-- The caller sends **only** the chat id (`sid` header, Streams `sid`) and the file: Google's file
-  id (`file-id` header) or its link (`file-link`; ai-core reads the id out of it and never fetches
-  it). Never file metadata, contents or Google tokens. ai-core reads the file with the user's own Drive connection.
+- Since 2026-11-28 through the Luna session endpoint only: `POST /v1/luna_sessions/send_message`
+  with `reqtype` `drive_file_summary` / `drive_file_search` (or intent detection choosing them on a
+  follow-up), with the user token (`Authorization: Bearer <user JWT>`, docs/USER_TOKENS.md).
+  `/v1/drive-files/summary` and `/search` were removed.
+- The caller sends **only** the chat id (`sid`, Streams `sid`) and the file: Google's file
+  id (`params.file_id`) or its link (`params.file_link`; ai-core reads the id out of it and never
+  fetches it). Never file metadata, contents or Google tokens. ai-core reads the file with the user's own Drive connection.
 - The file id is Google's id of the file (Google Picker `doc.id`, or from its link). It stays the
   same through edits, renames and moves, and for every user and chat.
 - A file seen for the first time (or changed since) is read before the request answers: it waits up
@@ -50,8 +52,13 @@ placeholder `ai_google_drive_connections`). ai-core needs, per user:
 ## 3. How it works
 
 ```
+<<<<<<< Updated upstream
 caller ─(user JWT)─► ai-core   POST /v1/drive-files/summary  or  /search
    1. the caller is a member of the chat (DISABLED for now: TODO)   else 404, nothing read
+=======
+caller ─(user JWT)─► ai-core   POST /v1/luna_sessions/send_message  (drive_file_summary / _search)
+   1. the caller is a member of the chat (streammembersinfo)        else 404, nothing read
+>>>>>>> Stashed changes
    2. the caller's Drive connection → access token                  else 403 connection_required
    3. Drive files.get with it: the user can open the file, and      else 404
       which content it holds (md5Checksum, or version for Google Docs/Sheets/Slides)

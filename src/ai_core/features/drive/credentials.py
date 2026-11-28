@@ -3,6 +3,10 @@ team that owns the connection, in MySQL), turned into short-lived access tokens.
 
 The user is always the caller of the request (RequestContext, from the verified token): ai-core
 never reads Drive with anyone else's credentials, and never receives Google tokens from a caller.
+
+The one exception is local only: `AI_CORE_GOOGLE__DEV_ACCESS_TOKEN` / `DEV_REFRESH_TOKEN` (refused
+by ApiSettings outside local) make every caller read one Google account, without the connection
+table.
 """
 
 from __future__ import annotations
@@ -57,13 +61,24 @@ class DriveCredentials:
         # keys shared with ai-core. Change this if they store them another way.
         self._fernet = MultiFernet([Fernet(key.get_secret_value()) for key in settings.token_encryption_keys])
         self._cache = cache
+        # Local only (ApiSettings refuses them elsewhere): one Google account for every caller.
+        self._dev_access_token = settings.dev_access_token
+        self._dev_refresh_token = settings.dev_refresh_token
 
     async def access_token(self, ctx: RequestContext) -> str:
         """The caller's Drive access token. ConnectionRequiredError when they have not connected
         their Drive, or Google no longer accepts the connection."""
+        if self._dev_access_token is not None:
+            log.warning("drive: local dev access token used for every caller")
+            return self._dev_access_token.get_secret_value()
         if token := self._cache.get(ctx):
             return token
-        token, lifetime = await self._google.access_token(await self._stored_refresh_token(ctx))
+        if self._dev_refresh_token is not None:
+            log.warning("drive: local dev refresh token used for every caller")
+            refresh_token = self._dev_refresh_token.get_secret_value()
+        else:
+            refresh_token = await self._stored_refresh_token(ctx)
+        token, lifetime = await self._google.access_token(refresh_token)
         self._cache.put(ctx, token, lifetime)
         return token
 

@@ -20,17 +20,25 @@ import logging
 import re
 import time
 from collections.abc import AsyncIterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Protocol
 
 from ai_core.config import LLMSettings
 from ai_core.context import RequestContext
-from ai_core.errors import InputSizeError, LLMError
+from ai_core.errors import InputSizeError, LLMError, NotFoundError
 from ai_core.llm.catalog import ModelSpec, ReasoningPlan, get_model
 from ai_core.llm.choices import ModelChoices
 from ai_core.llm.providers.base import LLMProvider, ProviderRequest
 from ai_core.llm.tools import ToolSpec
-from ai_core.llm.types import LLMResponse, Message, StreamCompleted, StreamEvent, ToolChoice, Usage
+from ai_core.llm.types import (
+    Conversation,
+    LLMResponse,
+    Message,
+    StreamCompleted,
+    StreamEvent,
+    ToolChoice,
+    Usage,
+)
 
 log = logging.getLogger("ai_core.llm")
 
@@ -101,8 +109,19 @@ class LLMGateway:
         system: str = "",
         tools: Sequence[ToolSpec] = (),  # type: ignore[type-arg]
         tool_choice: ToolChoice = "auto",
+        conversation: Conversation | None = None,
     ) -> LLMResponse:
+        """`conversation` (from `open_conversation`): the provider reads its history and adds this
+        turn to it; `messages` then holds only the new turn."""
         request = self._request(operation, messages, system, tools, tool_choice)
+        if conversation is not None:
+            if conversation.provider != request.model.provider:
+                log.error(
+                    "conversation belongs to another provider",
+                    extra={"fields": {"operation": operation.name, "model": request.model.key}},
+                )
+                raise LLMError()
+            request = replace(request, conversation_id=conversation.id)
         provider = self._provider(request.model)
         started = time.perf_counter()
         response = await provider.generate(request)
@@ -143,11 +162,39 @@ class LLMGateway:
             if not latest.is_empty:
                 await self._record(ctx, operation, request.model, latest, complete=complete)
 
-    async def check_input_size(self, operation: Operation, content: Any) -> int:
+    async def open_conversation(
+        self, ctx: RequestContext, operation: Operation, conversation_id: str | None = None
+    ) -> Conversation:
+        """A provider-kept conversation for the caller, with the provider of `operation`'s model.
+        Without an id, a new one tagged with the caller's site and user. With an id (sent by the
+        caller, so untrusted), that conversation only if it was created for this same site and
+        user; otherwise NotFoundError, which does not reveal whether it exists."""
+        model = self._resolve(operation).model
+        provider = self._provider(model)
+        owner = {"site_id": ctx.site_id, "archive_id": ctx.archive_id}
+        if conversation_id is None:
+            return Conversation(await provider.create_conversation(owner), provider.name)
+        metadata = await provider.conversation_metadata(conversation_id)
+        if metadata is None or any(metadata.get(key) != value for key, value in owner.items()):
+            log.warning(
+                "conversation not found for caller",
+                extra={"fields": {"operation": operation.name, "exists": metadata is not None}},
+            )
+            raise NotFoundError("Conversation not found.")
+        return Conversation(conversation_id, provider.name)
+
+    async def add_to_conversation(self, conversation: Conversation, messages: Sequence[Message]) -> None:
+        """Adds turns that were answered without a model call in the conversation (e.g. a cached
+        summary), so the next calls in it see them. Only a conversation from `open_conversation`."""
+        await self._provider_named(conversation.provider).add_conversation_items(conversation.id, messages)
+
+    async def check_input_size(
+        self, operation: Operation, content: Any, *, min_tokens: int = MIN_INPUT_TOKENS
+    ) -> int:
         """The existing projects' check before a model call, for any provider: counts the tokens of
         `content` (serialised as JSON, as before) for the operation's model, and rejects too little
-        ("Insufficient Text found") or more than the model accepts ("Too much Text found") with a
-        422. Returns the count."""
+        ("Insufficient Text found", under `min_tokens`; 0 for chat, where "hi" is a valid message)
+        or more than the model accepts ("Too much Text found") with a 422. Returns the count."""
         model = self._resolve(operation).model
         # As before: the content serialised as JSON. ensure_ascii=False counts non-English text as
         # written; escaped (backslash-u) sequences would inflate its count several times.
@@ -157,7 +204,7 @@ class LLMGateway:
             "input size",
             extra={"fields": {"operation": operation.name, "model": model.key, "tokens": tokens}},
         )
-        if tokens < MIN_INPUT_TOKENS:
+        if tokens < min_tokens:
             raise InputSizeError("Insufficient Text found")
         if tokens > model.max_input_tokens:
             raise InputSizeError("Too much Text found")
@@ -251,6 +298,13 @@ class LLMGateway:
         provider = self._providers.get(model.provider)
         if provider is None:
             log.error("llm provider not configured", extra={"fields": {"provider": model.provider}})
+            raise LLMError()
+        return provider
+
+    def _provider_named(self, name: str) -> LLMProvider:
+        provider = self._providers.get(name)
+        if provider is None:
+            log.error("llm provider not configured", extra={"fields": {"provider": name}})
             raise LLMError()
         return provider
 

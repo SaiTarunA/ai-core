@@ -4,6 +4,9 @@ The conversation is ours: nothing is stored at OpenAI (`store=False`). Reasoning
 return their reasoning items with encrypted content; an assistant turn keeps all output items
 (`provider_state`) and replays them unchanged to the same model, as tool calling requires.
 Hosted web search is added when the operation asks for it; sources come back as citations.
+
+One exception (ARCHITECTURE §14, Luna chat): a request with a `conversation_id` uses OpenAI's
+Conversations API, so OpenAI keeps that conversation's history (the response is stored).
 """
 
 from __future__ import annotations
@@ -92,6 +95,36 @@ class OpenAIProvider:
         usage = Usage(input_tokens=response.usage.prompt_tokens if response.usage else 0)
         return EmbeddingResult([list(item.embedding) for item in items], usage)
 
+    async def create_conversation(self, metadata: dict[str, str]) -> str:
+        try:
+            conversation = await self._client.conversations.create(metadata=metadata)
+        except openai.OpenAIError as exc:
+            raise _mapped(exc) from None
+        return str(conversation.id)
+
+    async def conversation_metadata(self, conversation_id: str) -> dict[str, str] | None:
+        try:
+            conversation = await self._client.conversations.retrieve(conversation_id)
+        except openai.NotFoundError:
+            return None
+        except openai.OpenAIError as exc:
+            raise _mapped(exc) from None
+        metadata = getattr(conversation, "metadata", None)
+        return dict(metadata) if isinstance(metadata, dict) else {}
+
+    async def add_conversation_items(self, conversation_id: str, messages: Sequence[Message]) -> None:
+        items: list[Any] = [
+            {"type": "message", "role": m.role, "content": m.text}
+            for m in messages
+            if m.role in ("user", "assistant")
+        ]
+        if not items:
+            return
+        try:
+            await self._client.conversations.items.create(conversation_id, items=items)
+        except openai.OpenAIError as exc:
+            raise _mapped(exc) from None
+
     async def close(self) -> None:
         await self._client.close()
 
@@ -118,8 +151,12 @@ def request_kwargs(request: ProviderRequest) -> dict[str, Any]:
         "model": model.key,
         "input": _input_items(request.messages, model.key),
         "max_output_tokens": max(request.max_output_tokens, model.min_output_tokens),
-        "store": False,
     }
+    if request.conversation_id:
+        # OpenAI keeps the history: the response is stored and added to the conversation.
+        kwargs["conversation"] = request.conversation_id
+    else:
+        kwargs["store"] = False
     if request.system:
         kwargs["instructions"] = request.system
     if request.temperature is not None and model.supports_temperature:
