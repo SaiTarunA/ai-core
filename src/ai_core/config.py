@@ -185,6 +185,8 @@ class ApiSettings(CommonSettings):
 
     # Both required outside local (Google Drive needs them):
     # AI_CORE_OPENSEARCH__HOSTS='["https://search-1:9200"]', AI_CORE_GOOGLE__CLIENT_ID=...
+    # None when not configured; the env lines above fill them in. Never a default instance: that
+    # is built when this module loads, before any env file is read, and fails (required fields).
     opensearch: OpenSearchSettings | None = None
     google: GoogleSettings | None = None
 
@@ -210,8 +212,18 @@ class ApiSettings(CommonSettings):
                 raise ValueError("AI_CORE_ENABLE_API_DOCS is only allowed when AI_CORE_ENVIRONMENT=local")
             if not self.user_token_keys:
                 raise ValueError("AI_CORE_USER_TOKEN_KEYS must be set outside local")
-            if self.opensearch is None or self.google is None:
-                raise ValueError("AI_CORE_OPENSEARCH__... and AI_CORE_GOOGLE__... must be set outside local")
+            missing = [
+                name
+                for name, section in (
+                    ("AI_CORE_OPENSEARCH__...", self.opensearch),
+                    ("AI_CORE_GOOGLE__...", self.google),
+                )
+                if section is None
+            ]
+            if missing:
+                raise ValueError(
+                    f"{' and '.join(missing)} must be set outside local (Google Drive needs them)"
+                )
         return self
 
 

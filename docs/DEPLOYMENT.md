@@ -74,7 +74,8 @@ network limited to IPv4/IPv6/Unix sockets, and a system-call allow-list. Oracle 
    useradd --system --no-create-home --shell /usr/sbin/nologin ai-core
    install -d -o root -g ai-core -m 0750 /etc/ai-core
    ```
-3. **The release** in `/opt/ai-core` (see Layout), owned by root.
+3. **The release** in `/opt/ai-core` (see Layout), owned by root and writable by no one else:
+   `chown -R root:root /opt/ai-core` and `chmod -R go-w /opt/ai-core`.
 4. **Configuration:** copy `/opt/ai-core/.env.example` and `.env.api.example` to
    `/etc/ai-core/.env` and `/etc/ai-core/.env.api`, fill them in there (on servers:
    `AI_CORE_ENVIRONMENT=production`, `AI_CORE_BIND`, `AI_CORE_WORKERS`), then
@@ -87,8 +88,16 @@ network limited to IPv4/IPv6/Unix sockets, and a system-call allow-list. Oracle 
 ```bash
 systemctl stop ai-core-api              # updates only: before replacing the files
 # put the release in /opt/ai-core (git, svn, archive...)
+chown -R root:root /opt/ai-core         # the code is root's...
+chmod -R go-w /opt/ai-core              # ...and writable by no one else (read access stays)
 bash /opt/ai-core/deploy/deploy.sh
 ```
+
+The `chown` / `chmod` lines matter whatever put the files there: copy tools (SFTP/WinSCP from
+Windows, archives extracted with umask `000`) often leave them writable by everyone
+(`-rw-rw-rw-`). `deploy.sh` runs as root, so a file any account can edit would let that account
+run commands as root on the next deploy; `deploy.sh` refuses such a release rather than
+silently fixing it.
 
 `deploy.sh` checks the release, installs exactly the locked dependencies (`uv.lock`), checks
 `/etc/ai-core` against the new code (a configuration it rejects leaves the service stopped,
