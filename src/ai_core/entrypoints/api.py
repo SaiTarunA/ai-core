@@ -39,6 +39,10 @@ async def lifespan(app: Any) -> AsyncGenerator[None, None]:
         shutdown_logging()  # write out queued lines before the process exits
 
 
-app = create_api_app(lifespan=lifespan, enable_docs=settings.enable_api_docs)
+app = create_api_app(
+    lifespan=lifespan,
+    enable_docs=settings.enable_api_docs,
+    cors_origins=settings.dev_cors_origins,  # local only (config.py refuses it elsewhere)
+)
 
 # uv run uvicorn ai_core.entrypoints.api:app --host 127.0.0.1 --port 8000 --reload

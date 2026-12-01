@@ -18,6 +18,7 @@ from __future__ import annotations
 import base64
 import binascii
 import os
+import re
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
@@ -166,6 +167,8 @@ _RESERVED_ISSUERS = frozenset({"in-app-agent"})
 
 # An IPv4 address or a bracketed IPv6 address, then the port: never a host name.
 _BIND = r"^(\d{1,3}(\.\d{1,3}){3}|\[[0-9A-Fa-f:]+\]):\d{1,5}$"
+# A browser origin: http(s), a host name, IPv4 or bracketed IPv6, an optional port. Nothing else.
+_ORIGIN = r"https?://([A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*|\[[0-9A-Fa-f:]+\])(:\d{1,5})?"
 
 
 class ApiSettings(CommonSettings):
@@ -210,6 +213,23 @@ class ApiSettings(CommonSettings):
     # AI_CORE_GOOGLE__DEV_..._TOKEN (scripts/dev_google_token.py connect).
     dev_no_db: bool = False
 
+    # LOCAL ONLY (refused elsewhere): browser origins allowed to call the api directly (CORS), for a
+    # local test page, e.g. ["http://localhost:5173"]. Exact origins only (scheme, host, optional
+    # port; no "*", no path). On servers only the Node backend calls ai-core (ARCHITECTURE §1-2),
+    # server to server, so no CORS.
+    dev_cors_origins: list[str] = []
+
+    @field_validator("dev_cors_origins")
+    @classmethod
+    def _exact_origins(cls, origins: list[str]) -> list[str]:
+        for origin in origins:
+            if not re.fullmatch(_ORIGIN, origin):
+                raise ValueError(
+                    f"AI_CORE_DEV_CORS_ORIGINS: {origin!r} must be an exact origin such as "
+                    "http://localhost:5173 (no '*', no path, no trailing '/')"
+                )
+        return origins
+
     @field_validator("mysql")
     @classmethod
     def _database_names(cls, databases: dict[str, MySQLDatabase]) -> dict[str, MySQLDatabase]:
@@ -230,6 +250,8 @@ class ApiSettings(CommonSettings):
         if self.environment != "local":
             if self.dev_no_db:
                 raise ValueError("AI_CORE_DEV_NO_DB is only allowed when AI_CORE_ENVIRONMENT=local")
+            if self.dev_cors_origins:
+                raise ValueError("AI_CORE_DEV_CORS_ORIGINS is only allowed when AI_CORE_ENVIRONMENT=local")
             if self.enable_api_docs:
                 raise ValueError("AI_CORE_ENABLE_API_DOCS is only allowed when AI_CORE_ENVIRONMENT=local")
             if not self.user_token_keys:

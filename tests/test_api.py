@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 from fastapi.testclient import TestClient
 
+from ai_core.api.app import create_api_app
 from ai_core.entrypoints.api import app
 from tests.conftest import auth_header, user_token
 
@@ -55,6 +56,33 @@ def test_rejection_does_not_say_why() -> None:
         expired = client.get("/v1/auth/me", headers=auth_header(user_token(lifetime=-10)))
         unknown_key = client.get("/v1/auth/me", headers=auth_header(user_token(kid="other")))
     assert expired.json() == unknown_key.json()
+
+
+PAGE = "http://localhost:5173"
+PREFLIGHT = {"Origin": PAGE, "Access-Control-Request-Method": "POST"}
+
+
+def test_no_cors_by_default() -> None:
+    """Only Node calls the api, server to server: browsers get no CORS headers."""
+    with TestClient(app) as client:
+        response = client.get("/health", headers={"Origin": PAGE})
+    assert "access-control-allow-origin" not in response.headers
+
+
+def test_dev_cors_allows_only_the_configured_origin() -> None:
+    local = create_api_app(cors_origins=[PAGE])
+    with TestClient(local) as client:
+        allowed = client.options(
+            "/v1/auth/me", headers={**PREFLIGHT, "Access-Control-Request-Headers": "authorization"}
+        )
+        other = client.options("/v1/auth/me", headers={**PREFLIGHT, "Origin": "http://localhost:3000"})
+        unauthenticated = client.get("/v1/auth/me", headers={"Origin": PAGE})
+    assert allowed.status_code == 200
+    assert allowed.headers["access-control-allow-origin"] == PAGE
+    assert "access-control-allow-credentials" not in allowed.headers
+    assert other.status_code == 400
+    assert "access-control-allow-origin" not in other.headers
+    assert unauthenticated.status_code == 401  # CORS lets the browser in; the token is still required
 
 
 def test_api_docs_disabled_by_default() -> None:

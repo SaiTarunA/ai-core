@@ -29,6 +29,7 @@ def _key(public_key: str, issuer: str = "streams-node") -> dict[str, str]:
         pytest.param({"user_token_max_lifetime_seconds": 300}, id="lifetime-over-60s"),
         pytest.param({"opensearch": None}, id="no-opensearch"),
         pytest.param({"google": None}, id="no-google"),
+        pytest.param({"dev_cors_origins": ["http://localhost:5173"]}, id="dev-cors"),
     ],
 )
 def test_api_settings_rules_outside_local(overrides: dict, monkeypatch) -> None:
@@ -120,6 +121,22 @@ def test_bind_takes_an_ip_and_port(bind: str) -> None:
 def test_bind_rejects_anything_else(bind: str) -> None:
     with pytest.raises(ValidationError):
         ApiSettings(bind=bind)
+
+
+@pytest.mark.parametrize(
+    "origin", ["http://localhost:5173", "https://127.0.0.1:5173", "http://[::1]:5173", "http://dev.local"]
+)
+def test_dev_cors_takes_exact_origins(origin: str) -> None:
+    assert ApiSettings(dev_cors_origins=[origin]).dev_cors_origins == [origin]
+
+
+@pytest.mark.parametrize(
+    "origin",
+    ["*", "http://*.local", "http://localhost:5173/", "http://localhost:5173/app", "localhost:5173", "null"],
+)
+def test_dev_cors_rejects_anything_but_an_exact_origin(origin: str) -> None:
+    with pytest.raises(ValidationError):
+        ApiSettings(dev_cors_origins=[origin])
 
 
 @pytest.mark.parametrize("workers", [0, 17])
