@@ -7,6 +7,7 @@ feature services they build; features themselves never reach for globals.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 
 import httpx
@@ -19,6 +20,8 @@ from ai_core.datastores.opensearch import OpenSearch
 from ai_core.llm.choices import load_model_choices
 from ai_core.llm.gateway import LLMGateway
 from ai_core.llm.providers.base import LLMProvider
+
+log = logging.getLogger("ai_core.container")
 
 # Outbound HTTPS to third-party APIs (Google Drive): per attempt, generous for file downloads.
 HTTP_TIMEOUT = httpx.Timeout(60.0, connect=10.0)
@@ -59,17 +62,27 @@ async def open_resources(settings: ApiSettings) -> Resources:
     global _resources
     if _resources is not None:
         raise RuntimeError("Resources are already open.")
-    mysql = MySQL(settings.mysql, retry_count=settings.mysql_failover_retry_count)
-    await mysql.check_connections()
+    if settings.dev_no_db:
+        # Local testing (devmode.py): no database. MySQL has no databases, so any query that is not
+        # routed to the in-memory stores fails loudly; billing rows are logged.
+        from ai_core.devmode import LoggedBillingRepository
+
+        log.warning("DEV no-db mode: MySQL and OpenSearch replaced by in-memory stores, nothing saved")
+        mysql = MySQL({})
+        billing = BillingRecorder(LoggedBillingRepository())  # type: ignore[arg-type]
+    else:
+        mysql = MySQL(settings.mysql, retry_count=settings.mysql_failover_retry_count)
+        await mysql.check_connections()
+        billing = BillingRecorder(BillingRepository(mysql))
     llm = LLMGateway(
         build_llm_providers(settings.llm),
-        BillingRecorder(BillingRepository(mysql)),
+        billing,
         settings.llm,
         load_model_choices(),
         require_providers=settings.environment != "local",
     )
     opensearch = None
-    if settings.opensearch is not None:
+    if settings.opensearch is not None and not settings.dev_no_db:
         opensearch = OpenSearch(settings.opensearch)
         await opensearch.check_connection()
     http = httpx.AsyncClient(timeout=HTTP_TIMEOUT, follow_redirects=False)

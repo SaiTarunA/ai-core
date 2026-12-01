@@ -38,7 +38,12 @@ def drive_service() -> DriveService:
     """Built from the process's shared resources when a Drive function runs (503 when Drive is not
     configured on this server)."""
     shared = resources()
-    google_settings = get_api_settings().google
+    settings = get_api_settings()
+    google_settings = settings.google
+    if settings.dev_no_db and google_settings is not None:  # local only: in-memory stores (devmode.py)
+        from ai_core.devmode import drive_service as dev_drive_service
+
+        return dev_drive_service(shared.http, shared.llm, google_settings, _tokens, _jobs)
     if shared.opensearch is None or google_settings is None:
         raise UpstreamUnavailableError("Google Drive is not configured on this server.")
     repository = DriveRepository(shared.mysql)

@@ -205,6 +205,11 @@ class ApiSettings(CommonSettings):
     opensearch: OpenSearchSettings | None = None
     google: GoogleSettings | None = None
 
+    # LOCAL ONLY (refused elsewhere): MySQL and OpenSearch replaced by in-memory stores (devmode.py),
+    # to try the whole flow with no database. Nothing is saved; billing rows are logged. Drive needs
+    # AI_CORE_GOOGLE__DEV_..._TOKEN (scripts/dev_google_token.py connect).
+    dev_no_db: bool = False
+
     @field_validator("mysql")
     @classmethod
     def _database_names(cls, databases: dict[str, MySQLDatabase]) -> dict[str, MySQLDatabase]:
@@ -223,6 +228,8 @@ class ApiSettings(CommonSettings):
             except ValueError as exc:
                 raise ValueError(f"AI_CORE_USER_TOKEN_KEYS[{key_id!r}]: {exc}") from None
         if self.environment != "local":
+            if self.dev_no_db:
+                raise ValueError("AI_CORE_DEV_NO_DB is only allowed when AI_CORE_ENVIRONMENT=local")
             if self.enable_api_docs:
                 raise ValueError("AI_CORE_ENABLE_API_DOCS is only allowed when AI_CORE_ENVIRONMENT=local")
             if not self.user_token_keys:
