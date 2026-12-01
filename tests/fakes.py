@@ -6,8 +6,9 @@
 - `FakeMySQL`: answers queries with rows you choose, records every call with its parameters
   (so tests can assert the site and user were bound from the context, not from the caller).
 - `FakeLLMProvider` + `make_gateway()`: a real `LLMGateway` (real operations, billing, logging)
-  in front of a provider that answers with text you choose and records each request. Its
-  embeddings are bag-of-words vectors: texts sharing words get similar vectors.
+  in front of a provider that answers with text you choose and records each request.
+- `FakeEmbeddingProvider` + `make_embedder()`: a real `Embedder` in front of a provider whose
+  vectors are bag-of-words: texts sharing words get similar vectors.
 - `FakeOpenSearchClient` + `fake_opensearch()`: the real `datastores.opensearch.OpenSearch` (site
   scoping included) in front of a client that records every request instead of sending it.
 """
@@ -27,12 +28,15 @@ from ai_core.config import LLMSettings, OpenSearchSettings
 from ai_core.context import RequestContext
 from ai_core.datastores.mysql import ExecuteResult
 from ai_core.datastores.opensearch import OpenSearch
+from ai_core.embeddings.catalog import EmbeddingModel
+from ai_core.embeddings.choices import EmbeddingChoice, EmbeddingChoices
+from ai_core.embeddings.embedder import Embedder
+from ai_core.embeddings.types import EmbeddingResult, Purpose
 from ai_core.llm.catalog import ModelSpec
 from ai_core.llm.choices import Defaults, ModelChoices, OperationChoice
 from ai_core.llm.gateway import LLMGateway
 from ai_core.llm.providers.base import ProviderRequest, UsageSink
 from ai_core.llm.types import (
-    EmbeddingResult,
     LLMResponse,
     Message,
     StreamCompleted,
@@ -96,7 +100,6 @@ class FakeLLMProvider:
         self.text = text
         self.usage = usage or Usage(input_tokens=1000, output_tokens=100)
         self.requests: list[ProviderRequest] = []
-        self.embedded: list[list[str]] = []  # the texts of each embed call
 
     def _response(self, request: ProviderRequest) -> LLMResponse:
         message = Message("assistant", self.text)
@@ -116,10 +119,24 @@ class FakeLLMProvider:
     async def count_tokens(self, model: ModelSpec, text: str) -> int:
         return len(text.split())  # one token per word
 
-    async def embed(self, model: ModelSpec, texts: Sequence[str]) -> EmbeddingResult:
+    async def close(self) -> None:
+        pass
+
+
+class FakeEmbeddingProvider:
+    """Bag-of-words vectors of the model's size, one token per word. Records each call's texts in
+    `embedded` and its purpose in `purposes`."""
+
+    def __init__(self, name: str = "openai") -> None:
+        self.name = name
+        self.embedded: list[list[str]] = []
+        self.purposes: list[Purpose] = []
+
+    async def embed(self, model: EmbeddingModel, texts: Sequence[str], purpose: Purpose) -> EmbeddingResult:
         self.embedded.append(list(texts))
-        vectors = [word_vector(text, model.dimensions or 8) for text in texts]
-        return EmbeddingResult(vectors, Usage(input_tokens=sum(len(t.split()) for t in texts)))
+        self.purposes.append(purpose)
+        vectors = [word_vector(text, model.dimensions) for text in texts]
+        return EmbeddingResult(vectors, sum(len(t.split()) for t in texts))
 
     async def close(self) -> None:
         pass
@@ -138,27 +155,45 @@ class RecordingBilling:
             {"ctx": ctx, "operation": operation, "model": model.key, "usage": usage, "complete": complete}
         )
 
+    async def record_embedding(
+        self, ctx: RequestContext, *, operation: str, model: EmbeddingModel, input_tokens: int
+    ) -> None:
+        usage = Usage(input_tokens=input_tokens)
+        self.records.append(
+            {"ctx": ctx, "operation": operation, "model": model.key, "usage": usage, "complete": True}
+        )
+
 
 def make_gateway(
     *operations: str,
     provider: FakeLLMProvider | None = None,
     model: str = "gpt-6-luna",
     max_output_tokens: int = 1000,
-    embedding_operations: Sequence[str] = (),
-    embedding_model: str = "text-embedding-3-small",
+    billing: RecordingBilling | None = None,
 ) -> tuple[LLMGateway, FakeLLMProvider, RecordingBilling]:
     """A real LLMGateway whose operations.toml holds `[defaults]` plus an empty entry for each
-    named operation, and an entry using `embedding_model` for each embedding operation. The
-    provider answers for every model."""
+    named operation. The provider answers for every model."""
     provider = provider or FakeLLMProvider()
-    billing = RecordingBilling()
+    billing = billing or RecordingBilling()
     entries = {name: OperationChoice() for name in operations}
-    entries |= {name: OperationChoice(model=embedding_model) for name in embedding_operations}
     choices = ModelChoices(
         defaults=Defaults(model=model, max_output_tokens=max_output_tokens), operations=entries
     )
     providers = {"openai": provider, "anthropic": provider}
     return LLMGateway(providers, billing, LLMSettings(), choices), provider, billing
+
+
+def make_embedder(
+    *operations: str,
+    model: str = "text-embedding-3-small",
+    billing: RecordingBilling | None = None,
+) -> tuple[Embedder, FakeEmbeddingProvider, RecordingBilling]:
+    """A real Embedder whose operations.toml has an entry using `model` for each named operation.
+    Pass the gateway's `billing` to see both kinds of calls in one list."""
+    provider = FakeEmbeddingProvider()
+    billing = billing or RecordingBilling()
+    choices = EmbeddingChoices(operations={name: EmbeddingChoice(model=model) for name in operations})
+    return Embedder({"openai": provider}, billing, choices), provider, billing
 
 
 class _FakeIndices:

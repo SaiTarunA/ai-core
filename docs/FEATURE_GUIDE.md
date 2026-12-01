@@ -41,7 +41,8 @@ src/ai_core/
 │  ├─ models.py               data shapes the service returns (when useful)
 │  └─ prompts.py              prompts (when long)
 ├─ api/routes/<feature>.py    REST routes: thin, call the service; registered in api/app.py
-└─ llm/operations.toml        one [operations.<name>] entry per model call kind
+├─ llm/operations.toml        one [operations.<name>] entry per model call kind
+└─ embeddings/operations.toml one [operations.<name>] entry per embedding kind (only if it embeds)
 tests/features/test_<feature>.py
 ```
 
@@ -214,7 +215,8 @@ All four must pass. Then check:
 - [ ] Permission checks in the service, before data is read.
 - [ ] Every query is a scoped `Query`; no `OR` around the site filter; every `UNION` branch filters.
 - [ ] Every model call goes through `LLMGateway` with an `Operation` that has an entry in
-      `operations.toml`; no `openai` / `anthropic` imports in features.
+      `operations.toml`; every embedding through the `Embedder` with an `EmbeddingOperation` in
+      `embeddings/operations.toml`; no `openai` / `anthropic` imports in features.
 - [ ] Other people's content is marked as data in prompts; `web_search` only if truly needed
       (it sends model-written queries outside Streams).
 - [ ] Nothing sensitive logged (no message text, prompts, outputs, tokens); logs use

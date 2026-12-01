@@ -1,11 +1,10 @@
 """The single entry point every feature uses to call a model.
 
 A feature names an `Operation` ("chat_summary") and calls `gateway.generate(ctx, operation, ...)`
-or `gateway.stream(...)`, or `gateway.embed(...)` for an operation whose model is an embedding
-model. How the operation calls a model (model, limits, effort, web search) is defined only in
-`llm/operations.toml`: `[defaults]` plus the operation's own entry, with
-`AI_CORE_LLM__FORCE_MODEL` as an emergency switch for the model of every generating operation (see
-llm/choices.py; embeddings are exempt: stored vectors only match vectors of the same model). The
+or `gateway.stream(...)`. How the operation calls a model (model, limits, effort, web search) is
+defined only in `llm/operations.toml`: `[defaults]` plus the operation's own entry, with
+`AI_CORE_LLM__FORCE_MODEL` as an emergency switch for the model of every operation (see
+llm/choices.py). Embedding models are not here: `embeddings/` (Embedder). The
 gateway calls the provider and records usage for EVERY call, including a stream cut off before it
 finished. Features never import a provider SDK or `llm/providers/`.
 
@@ -44,8 +43,6 @@ log = logging.getLogger("ai_core.llm")
 
 # Below this, there is too little text to work with (DEFAULT_OPENAI_MIN_OUTPUT_TOKENS before).
 MIN_INPUT_TOKENS = 30
-# Most texts one embed call takes (OpenAI accepts up to 2,048 per request).
-MAX_EMBED_TEXTS = 2048
 _OPERATION_NAME = re.compile(r"^[a-z][a-z0-9_]{0,29}$")  # ai_billing_info.ai_operation_type is 30 chars
 
 
@@ -210,33 +207,6 @@ class LLMGateway:
             raise InputSizeError("Too much Text found")
         return tokens
 
-    async def embed(
-        self, ctx: RequestContext, operation: Operation, texts: Sequence[str]
-    ) -> list[list[float]]:
-        """One vector per text, in order: one provider request, billed like any other call. The
-        operation's model must be an embedding model; at most MAX_EMBED_TEXTS texts per call."""
-        if not texts:
-            return []
-        if len(texts) > MAX_EMBED_TEXTS:
-            raise ValueError(f"At most {MAX_EMBED_TEXTS} texts per embed call, got {len(texts)}.")
-        model = self.embedding_model(operation)
-        started = time.perf_counter()
-        result = await self._provider(model).embed(model, texts)
-        if len(result.vectors) != len(texts):
-            log.error("embedding count mismatch", extra={"fields": {"operation": operation.name}})
-            raise LLMError()
-        self._log(operation, model, result.usage, "end", started)
-        await self._record(ctx, operation, model, result.usage, complete=True)
-        return result.vectors
-
-    def embedding_model(self, operation: Operation) -> ModelSpec:
-        """The embedding model an operation uses (to check an index was built with the same one)."""
-        model = self._resolve(operation).model
-        if model.kind != "embedding":
-            log.error("operation's model cannot embed", extra={"fields": {"operation": operation.name}})
-            raise LLMError()
-        return model
-
     async def close(self) -> None:
         for provider in self._providers.values():
             await provider.close()
@@ -250,9 +220,6 @@ class LLMGateway:
         tool_choice: ToolChoice,
     ) -> ProviderRequest:
         resolved = self._resolve(operation)
-        if resolved.model.kind != "llm":
-            log.error("operation's model cannot generate", extra={"fields": {"operation": operation.name}})
-            raise LLMError()
         return ProviderRequest(
             model=resolved.model,
             system=system,
@@ -273,7 +240,7 @@ class LLMGateway:
             raise LLMError()
         defaults = self._choices.defaults
         model = get_model(entry.model or defaults.model)
-        if self._settings.force_model and model.kind == "llm":
+        if self._settings.force_model:
             model = get_model(self._settings.force_model)
 
         def pick(name: str) -> object:
@@ -317,12 +284,6 @@ class LLMGateway:
         for name in self._choices.operations:
             if not _OPERATION_NAME.match(name):
                 raise ValueError(f"operations.toml: invalid operation name {name!r}")
-        for key, where in (
-            (self._choices.defaults.model, "defaults.model"),
-            (self._settings.force_model, ""),
-        ):
-            if key and get_model(key).kind != "llm":
-                raise ValueError(f"{where or 'AI_CORE_LLM__FORCE_MODEL'} must be a generating model: {key!r}")
         keys = [self._settings.force_model, self._choices.defaults.model]
         keys += [choice.model for choice in self._choices.operations.values()]
         for key in filter(None, keys):

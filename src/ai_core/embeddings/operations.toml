@@ -1,0 +1,11 @@
+# Which embedding model each embedding operation uses. Committed and reviewed with the code.
+# Loaded at startup by embeddings/choices.py; every operation used in code must have an entry here,
+# or startup fails. Models, sizes and prices: embeddings/catalog.py.
+#
+# No defaults and no emergency switch: each operation names its model, because stored vectors only
+# match vectors of the same model. Changing a model needs a new index (the feature's INDEX_NAME) and
+# re-indexing; the api process refuses to start on an index built for another model.
+
+# Document chunks and search questions (features/documents).
+[operations.document_embedding]
+model = "text-embedding-3-small"

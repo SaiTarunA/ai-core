@@ -115,6 +115,13 @@ tiktoken, which downloads its tokenizer files once: pre-fill `TIKTOKEN_CACHE_DIR
 without internet; Claude uses Anthropic's token-counting endpoint). Claude models think and count that against
 `max_output_tokens`, and accept no `temperature`.
 
+**Embed text** (embeddings/, separate from llm/): declare `NAME = EmbeddingOperation("name")` in
+the feature and add `[operations.name]` with its `model` to `embeddings/operations.toml` (no
+defaults: changing an embedding model needs a new index). Call
+`embedder.embed(ctx, operation, texts, purpose="document" | "query")` on the `Embedder` passed in
+(at most the model's `max_texts` per call; billed like model calls). Check an index against
+`embedder.model(operation)` (key and dimensions) at startup. Never import `embeddings/providers/`.
+
 **Add a query**: a `Query(database, sql, scope)` constant in the area's `queries.py`
 (`datastores/tenant_repository.py`). Scope `SITE` (default) must use `:site_id`, `USER` must use
 `:archive_id`, `UNSCOPED` needs a written reason (reviewed). Never pass `site_id`, `archive_id`
@@ -143,7 +150,7 @@ MCP tools yet: tests use a test-only tool (`caller_tool` fixture in `tests/conft
 
 Google Drive (2026-11-27, docs/DRIVE.md): file summary and search (`features/drive/`), reached
 only through the Luna session endpoint since 2026-11-28 (below; `/v1/drive-files/*` removed), on `features/documents/` (light readers in a child process,
-chunking, embedding, hybrid search); embeddings in the gateway (`LLMGateway.embed`); OpenSearch
+chunking, embedding, hybrid search); embeddings in `embeddings/` (`Embedder`, own key and catalog); OpenSearch
 (`datastores/opensearch.py`: the connection; `datastores/tenant_index.py`: `TenantIndex`, the base of
 every index store: site in every document, id, query and mapping, features pass filters only).
 MySQL tables proposed in docs/drive/schema.sql. Integration tests (`tests/integration/`) run

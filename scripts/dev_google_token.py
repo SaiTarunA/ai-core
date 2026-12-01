@@ -186,8 +186,8 @@ def check(file_link: str | None, file_id: str | None) -> None:
         reasons = [e.get("reason") for e in error.get("errors", [])]
         if "accessNotConfigured" in reasons:
             sys.exit(
-                f"3. file      {meta.status_code}: the Google Drive API is not enabled in the client's project: "
-                f"{error.get('message', '')[:300]}"
+                f"3. file      {meta.status_code}: the Google Drive API is not enabled in the client's "
+                f"project: {error.get('message', '')[:300]}"
             )
         sys.exit(
             f"3. file      {meta.status_code} {reasons}: this Google account cannot open the file ({file_id})"

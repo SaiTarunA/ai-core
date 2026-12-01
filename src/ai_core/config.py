@@ -114,6 +114,18 @@ class LLMSettings(BaseModel):
     force_model: str | None = None
 
 
+class EmbeddingSettings(BaseModel):
+    """Embedding providers (embeddings/). Their own API keys, separate from the language models': a
+    separate OpenAI project keeps embedding spend and rate limits apart. Secrets: `.env.api` only.
+    Which model each embedding operation uses is in the committed `embeddings/operations.toml`."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    openai_api_key: SecretStr | None = None
+    timeout_seconds: float = Field(default=60, gt=0, le=600)  # per attempt
+    max_retries: int = Field(default=2, ge=0, le=5)  # the SDK retries 408/409/429/5xx and network errors
+
+
 class OpenSearchSettings(BaseModel):
     """The OpenSearch cluster (vectors and keyword search). The password is a secret: `.env.api`
     only. Indexes and their tuning are not here: they belong to the features (constants.py)."""
@@ -197,6 +209,8 @@ class ApiSettings(CommonSettings):
 
     # Language models: AI_CORE_LLM__OPENAI_API_KEY=..., AI_CORE_LLM__FORCE_MODEL=...
     llm: LLMSettings = LLMSettings()
+    # Embedding models, with their own keys: AI_CORE_EMBEDDINGS__OPENAI_API_KEY=...
+    embeddings: EmbeddingSettings = EmbeddingSettings()
 
     # Both required outside local (Google Drive needs them):
     # AI_CORE_OPENSEARCH__HOSTS='["https://search-1:9200"]', AI_CORE_GOOGLE__CLIENT_ID=...

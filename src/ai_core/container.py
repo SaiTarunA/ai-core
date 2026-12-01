@@ -13,9 +13,12 @@ import httpx
 
 from ai_core.billing.repository import BillingRepository
 from ai_core.billing.service import BillingRecorder
-from ai_core.config import ApiSettings, LLMSettings
+from ai_core.config import ApiSettings, EmbeddingSettings, LLMSettings
 from ai_core.datastores.mysql import MySQL
 from ai_core.datastores.opensearch import OpenSearch
+from ai_core.embeddings.choices import load_embedding_choices
+from ai_core.embeddings.embedder import Embedder
+from ai_core.embeddings.providers.base import EmbeddingProvider
 from ai_core.llm.choices import load_model_choices
 from ai_core.llm.gateway import LLMGateway
 from ai_core.llm.providers.base import LLMProvider
@@ -28,6 +31,7 @@ HTTP_TIMEOUT = httpx.Timeout(60.0, connect=10.0)
 class Resources:
     mysql: MySQL
     llm: LLMGateway
+    embedder: Embedder
     opensearch: OpenSearch | None  # None only locally, when AI_CORE_OPENSEARCH__... is not set
     http: httpx.AsyncClient  # outbound HTTPS to third-party APIs (Google Drive); never to user URLs
 
@@ -55,25 +59,47 @@ def build_llm_providers(settings: LLMSettings) -> dict[str, LLMProvider]:
     return providers
 
 
+def build_embedding_providers(settings: EmbeddingSettings) -> dict[str, EmbeddingProvider]:
+    """One client per embedding provider that has an API key configured (its own key, not the
+    language models')."""
+    options = {"timeout_seconds": settings.timeout_seconds, "max_retries": settings.max_retries}
+    providers: dict[str, EmbeddingProvider] = {}
+    if settings.openai_api_key is not None:
+        from ai_core.embeddings.providers.openai_provider import OpenAIEmbeddings
+
+        providers["openai"] = OpenAIEmbeddings.from_settings(
+            settings.openai_api_key.get_secret_value(), **options
+        )
+    return providers
+
+
 async def open_resources(settings: ApiSettings) -> Resources:
     global _resources
     if _resources is not None:
         raise RuntimeError("Resources are already open.")
     mysql = MySQL(settings.mysql, retry_count=settings.mysql_failover_retry_count)
     await mysql.check_connections()
+    billing = BillingRecorder(BillingRepository(mysql))
+    require_providers = settings.environment != "local"
     llm = LLMGateway(
         build_llm_providers(settings.llm),
-        BillingRecorder(BillingRepository(mysql)),
+        billing,
         settings.llm,
         load_model_choices(),
-        require_providers=settings.environment != "local",
+        require_providers=require_providers,
+    )
+    embedder = Embedder(
+        build_embedding_providers(settings.embeddings),
+        billing,
+        load_embedding_choices(),
+        require_providers=require_providers,
     )
     opensearch = None
     if settings.opensearch is not None:
         opensearch = OpenSearch(settings.opensearch)
         await opensearch.check_connection()
     http = httpx.AsyncClient(timeout=HTTP_TIMEOUT, follow_redirects=False)
-    _resources = Resources(mysql=mysql, llm=llm, opensearch=opensearch, http=http)
+    _resources = Resources(mysql=mysql, llm=llm, embedder=embedder, opensearch=opensearch, http=http)
     return _resources
 
 
@@ -83,6 +109,7 @@ async def close_resources() -> None:
         await _resources.http.aclose()
         if _resources.opensearch is not None:
             await _resources.opensearch.close()
+        await _resources.embedder.close()
         await _resources.llm.close()
         await _resources.mysql.close()
         _resources = None

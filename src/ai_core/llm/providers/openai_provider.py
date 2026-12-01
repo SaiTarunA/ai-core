@@ -1,4 +1,5 @@
-"""OpenAI, through the Responses API. The only module that imports the `openai` SDK.
+"""OpenAI, through the Responses API. With `embeddings/providers/openai_provider.py`, the only modules
+that import the `openai` SDK.
 
 The conversation is ours: nothing is stored at OpenAI (`store=False`). Reasoning models then
 return their reasoning items with encrypted content; an assistant turn keeps all output items
@@ -26,7 +27,6 @@ from ai_core.llm.catalog import ModelSpec
 from ai_core.llm.providers.base import ProviderRequest, UsageSink
 from ai_core.llm.types import (
     Citation,
-    EmbeddingResult,
     LLMResponse,
     Message,
     ProviderState,
@@ -77,23 +77,6 @@ class OpenAIProvider:
     async def count_tokens(self, model: ModelSpec, text: str) -> int:
         """Counted locally with tiktoken (in a thread: large texts take a while)."""
         return await asyncio.to_thread(count_tokens_locally, model.key, text)
-
-    async def embed(self, model: ModelSpec, texts: Sequence[str]) -> EmbeddingResult:
-        # No encoding_format: the SDK then asks for base64 vectors and decodes them, a response
-        # ~3.6x smaller than JSON floats.
-        try:
-            response = await self._client.embeddings.create(model=model.key, input=list(texts))
-        except openai.OpenAIError as exc:
-            raise _mapped(exc) from None
-        items = sorted(response.data, key=lambda item: item.index)
-        if len(items) != len(texts):
-            log.error(
-                "openai embeddings count mismatch",
-                extra={"fields": {"model": model.key, "sent": len(texts), "received": len(items)}},
-            )
-            raise LLMError()
-        usage = Usage(input_tokens=response.usage.prompt_tokens if response.usage else 0)
-        return EmbeddingResult([list(item.embedding) for item in items], usage)
 
     async def create_conversation(self, metadata: dict[str, str]) -> str:
         try:

@@ -53,6 +53,8 @@ seconds.
 | Secrets, hosts, API keys | `.env.api` (never committed; see `.env.api.example`) |
 | Which model each operation uses, limits, effort, web search | `src/ai_core/llm/operations.toml` (committed, reviewed) |
 | Models and prices | `src/ai_core/llm/catalog.py` |
+| Which embedding model each embedding operation uses | `src/ai_core/embeddings/operations.toml` (committed, reviewed) |
+| Embedding models, sizes and prices | `src/ai_core/embeddings/catalog.py` |
 | Emergency: one model for everything | `AI_CORE_LLM__FORCE_MODEL` in `.env.api` |
 | Log file folder (unset: console) | `AI_CORE_LOG_DIR` in `.env` |
 | OpenSearch, Google Drive (required outside local) | `AI_CORE_OPENSEARCH__...`, `AI_CORE_GOOGLE__...` in `.env.api` |

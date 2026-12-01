@@ -9,7 +9,6 @@ from typing import Protocol
 from ai_core.llm.catalog import ModelSpec, ReasoningPlan
 from ai_core.llm.tools import ToolSpec
 from ai_core.llm.types import (
-    EmbeddingResult,
     LLMResponse,
     Message,
     StreamEvent,
@@ -49,10 +48,6 @@ class LLMProvider(Protocol):
 
     async def count_tokens(self, model: ModelSpec, text: str) -> int:
         """Input tokens `text` takes for `model`, as one user message."""
-        ...
-
-    async def embed(self, model: ModelSpec, texts: Sequence[str]) -> EmbeddingResult:
-        """One vector per text, in order, from an embedding model, in one request."""
         ...
 
     async def create_conversation(self, metadata: dict[str, str]) -> str:

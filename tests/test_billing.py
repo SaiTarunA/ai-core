@@ -87,7 +87,8 @@ async def test_failed_insert_is_logged_with_the_full_record(caplog) -> None:
             usage=Usage(1000, 0, 0, 100),
             complete=False,
         )
-    (record,) = caplog.records
+    # The repository also logs its failed query (without values); this test is about billing's line.
+    (record,) = [r for r in caplog.records if r.name == "ai_core.billing"]
     assert record.getMessage() == "billing record not saved"
     assert record.fields["site_id"] == "7" and record.fields["bill_amount"] == Decimal("0.000560")
     assert record.fields["breakdown"]["complete"] is False

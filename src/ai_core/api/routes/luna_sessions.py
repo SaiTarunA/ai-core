@@ -44,7 +44,7 @@ def drive_service() -> DriveService:
     repository = DriveRepository(shared.mysql)
     google = GoogleDrive(shared.http, google_settings)
     credentials = DriveCredentials(repository, google, google_settings, _tokens)
-    documents = DocumentService(ChunkStore(shared.opensearch), shared.llm)
+    documents = DocumentService(ChunkStore(shared.opensearch), shared.embedder)
     return DriveService(repository, credentials, google, documents, shared.llm, _jobs)
 
 

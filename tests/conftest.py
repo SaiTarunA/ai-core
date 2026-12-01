@@ -81,13 +81,17 @@ def auth_header(token: str) -> dict[str, str]:
 @pytest.fixture(autouse=True)
 def _isolated_operation_registry():
     """Operations declared by one test must not make another test's gateway startup check fail."""
+    from ai_core.embeddings.embedder import DECLARED_EMBEDDING_OPERATIONS
     from ai_core.llm.gateway import DECLARED_OPERATIONS
 
-    saved = set(DECLARED_OPERATIONS)
-    DECLARED_OPERATIONS.clear()
+    registries = (DECLARED_OPERATIONS, DECLARED_EMBEDDING_OPERATIONS)
+    saved = [set(registry) for registry in registries]
+    for registry in registries:
+        registry.clear()
     yield
-    DECLARED_OPERATIONS.clear()
-    DECLARED_OPERATIONS.update(saved)
+    for registry, before in zip(registries, saved, strict=True):
+        registry.clear()
+        registry.update(before)
 
 
 CALLER_TOOL = "test_caller"

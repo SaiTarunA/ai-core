@@ -106,14 +106,6 @@ class LLMResponse:
 
 
 @dataclass(frozen=True, slots=True)
-class EmbeddingResult:
-    """One vector per input text, in input order, and the tokens the call used."""
-
-    vectors: list[list[float]]
-    usage: Usage
-
-
-@dataclass(frozen=True, slots=True)
 class TextDelta:
     """A piece of the answer while streaming."""
 

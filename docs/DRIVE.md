@@ -96,11 +96,12 @@ caller ─(user JWT)─► ai-core   POST /v1/luna_sessions/send_message  (drive
 
 ## 5. Configuration
 
-`.env.api` (secrets): `AI_CORE_OPENSEARCH__HOSTS` (+ `USERNAME`, `PASSWORD`, `CA_CERTS`,
+`.env.api` (secrets): `AI_CORE_EMBEDDINGS__OPENAI_API_KEY` (embeddings, separate from the
+language models' key), `AI_CORE_OPENSEARCH__HOSTS` (+ `USERNAME`, `PASSWORD`, `CA_CERTS`,
 `NUMBER_OF_REPLICAS`), `AI_CORE_GOOGLE__CLIENT_ID`, `AI_CORE_GOOGLE__CLIENT_SECRET`,
 `AI_CORE_GOOGLE__TOKEN_ENCRYPTION_KEYS`, and the MySQL `streams` database. Both sections are required
 outside local. Tuning, committed: features/documents/constants.py, features/drive/constants.py,
-llm/operations.toml (`document_embedding`, `drive_summary`).
+embeddings/operations.toml (`document_embedding`), llm/operations.toml (`drive_summary`).
 
 Storage: MySQL tables in docs/drive/schema.sql (proposed); one OpenSearch index `ai-documents-v1`
 for every site (routed and filtered by site; 32x-compressed vectors on disk), created at startup.

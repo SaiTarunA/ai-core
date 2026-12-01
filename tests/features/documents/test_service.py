@@ -10,7 +10,7 @@ import pytest
 from ai_core.errors import UnreadableDocumentError
 from ai_core.features.documents.constants import EMBEDDING_BATCH, MAX_TOP_K
 from ai_core.features.documents.service import EMBEDDING, DocumentService
-from tests.fakes import make_ctx, make_gateway
+from tests.fakes import make_ctx, make_embedder
 from tests.features.documents.fakes import InMemoryChunkStore, read_here
 
 CTX = make_ctx(site_id="site-a")
@@ -28,9 +28,9 @@ EDITED = f"# Leave\n{LEAVE}\n# Travel\n{TRAVEL.replace('rule 3 ', 'rule three ')
 
 class Setup:
     def __init__(self, tmp_path: Path) -> None:
-        gateway, self.provider, self.billing = make_gateway(embedding_operations=[EMBEDDING.name])
+        embedder, self.provider, self.billing = make_embedder(EMBEDDING.name)
         self.store = InMemoryChunkStore()
-        self.service = DocumentService(self.store, gateway, reader=read_here)  # type: ignore[arg-type]
+        self.service = DocumentService(self.store, embedder, reader=read_here)  # type: ignore[arg-type]
         self._tmp = tmp_path
 
     def file(self, name: str, data: bytes) -> Path:
@@ -66,6 +66,7 @@ async def test_first_index_embeds_every_chunk_and_bills_it_to_the_caller(setup: 
     assert setup.store.revisions("site-a", "doc") == {"r1"}
     assert {record["operation"] for record in setup.billing.records} == {"document_embedding"}
     assert all(record["ctx"] is CTX for record in setup.billing.records)
+    assert set(setup.provider.purposes) == {"document"}
 
 
 async def test_a_new_revision_embeds_only_the_changed_chunks(setup: Setup) -> None:
@@ -124,6 +125,7 @@ async def test_search_finds_the_matching_section_of_that_revision_only(setup: Se
 
     assert len(passages) == 2 and all(p.context.endswith("Travel") for p in passages)
     assert setup.billing.records[-1]["usage"].input_tokens == 2  # the question was embedded and billed
+    assert setup.provider.purposes[-1] == "query"
     assert await setup.service.search(CTX, document_id="doc", revision="r9", query="Travel", top_k=2) == []
 
 

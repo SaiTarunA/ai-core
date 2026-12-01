@@ -2,7 +2,7 @@
 what is read, indexed or found).
 
 Chunk sizes and search weights were tuned for text-embedding-3-small. They do not carry over
-between embedding models: change them together with the model (llm/operations.toml,
+between embedding models: change them together with the model (embeddings/operations.toml,
 `document_embedding`) and a new INDEX_NAME.
 """
 

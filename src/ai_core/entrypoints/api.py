@@ -26,12 +26,12 @@ log = logging.getLogger("ai_core.api")
 @asynccontextmanager
 async def lifespan(app: Any) -> AsyncGenerator[None, None]:
     log.info("api process starting", extra={"fields": {"environment": settings.environment}})
-    shared = await open_resources(settings)  # MySQL pools, OpenSearch, model providers
+    shared = await open_resources(settings)  # MySQL pools, OpenSearch, model and embedding providers
     try:
         if shared.opensearch is not None:
             # The documents index exists and was built for the configured embedding model; the
             # process does not start otherwise (OpenSearch down, or an index built differently).
-            await DocumentService(ChunkStore(shared.opensearch), shared.llm).ensure_ready()
+            await DocumentService(ChunkStore(shared.opensearch), shared.embedder).ensure_ready()
         yield
     finally:
         await close_resources()

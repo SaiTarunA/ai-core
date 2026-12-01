@@ -27,7 +27,7 @@ from ai_core.features.drive.jobs import FileJobs
 from ai_core.features.drive.models import FileSearch, FileSummary
 from ai_core.features.drive.service import DriveService
 from ai_core.features.drive.summary import DRIVE_SUMMARY
-from tests.fakes import FakeLLMProvider, make_ctx, make_gateway
+from tests.fakes import FakeLLMProvider, make_ctx, make_embedder, make_gateway
 from tests.features.documents.fakes import InMemoryChunkStore, read_here
 from tests.features.documents.helpers import make_docx
 from tests.features.drive.fakes import GOOGLE, FakeGoogle, InMemoryDriveRepository
@@ -51,10 +51,9 @@ class Setup:
         self.google = FakeGoogle()
         self.store = InMemoryChunkStore()
         self.provider = FakeLLMProvider(text=SUMMARY)
-        gateway, _, self.billing = make_gateway(
-            DRIVE_SUMMARY.name, embedding_operations=[EMBEDDING.name], provider=self.provider
-        )
-        documents = DocumentService(self.store, gateway, reader=read_here)  # type: ignore[arg-type]
+        gateway, _, self.billing = make_gateway(DRIVE_SUMMARY.name, provider=self.provider)
+        embedder, self.embeddings, _ = make_embedder(EMBEDDING.name, billing=self.billing)
+        documents = DocumentService(self.store, embedder, reader=read_here)  # type: ignore[arg-type]
         credentials = DriveCredentials(self.repository, self.google, GOOGLE, AccessTokenCache())  # type: ignore[arg-type]
         self.jobs = FileJobs()
         self.service = DriveService(
@@ -85,7 +84,7 @@ class Setup:
 
     @property
     def embedded(self) -> int:
-        return sum(len(batch) for batch in self.provider.embedded)
+        return sum(len(batch) for batch in self.embeddings.embedded)
 
 
 @pytest.fixture

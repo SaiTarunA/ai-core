@@ -26,12 +26,6 @@ web_search = false
 
 # Operations are added here as features are migrated.
 
-# Embeds document chunks and search questions (features/documents). Changing the model changes the
-# vectors: it also needs a new index (documents constants.INDEX_NAME) and re-indexing, which the
-# api process enforces at startup. FORCE_MODEL never applies to embedding operations.
-[operations.document_embedding]
-model = "text-embedding-3-small"
-
 # Luna chat (features/luna_chat), migrated with the existing project's settings. These three need an
 # OpenAI model: the conversation history is kept in OpenAI's Conversations API (ARCHITECTURE §14).
 # Which of the three below handles a message: the model must call one tool. No reasoning.

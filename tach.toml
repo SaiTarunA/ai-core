@@ -28,10 +28,15 @@ depends_on = ["ai_core.config", "ai_core.context", "ai_core.errors", "ai_core.ob
 # Opens the process's shared resources. Used by transports and entrypoints, never by features
 # (features get their resources passed in).
 path = "ai_core.container"
-depends_on = ["ai_core.config", "ai_core.datastores", "ai_core.llm", "ai_core.billing"]
+depends_on = ["ai_core.config", "ai_core.datastores", "ai_core.llm", "ai_core.embeddings", "ai_core.billing"]
 
 [[modules]]
 path = "ai_core.llm"
+depends_on = ["ai_core.config", "ai_core.context", "ai_core.errors", "ai_core.observability"]
+
+[[modules]]
+# Embedding models (text -> vectors). Never imports llm, nor llm it.
+path = "ai_core.embeddings"
 depends_on = ["ai_core.config", "ai_core.context", "ai_core.errors", "ai_core.observability"]
 
 [[modules]]
@@ -39,9 +44,10 @@ path = "ai_core.auth"
 depends_on = ["ai_core.config", "ai_core.context", "ai_core.errors", "ai_core.observability"]
 
 [[modules]]
-# Records the cost of every model call (ai_billing_info). Used by the LLM gateway via the container.
+# Records the cost of every model and embedding call (ai_billing_info). Used by the LLM gateway and
+# the Embedder via the container.
 path = "ai_core.billing"
-depends_on = ["ai_core.config", "ai_core.context", "ai_core.errors", "ai_core.observability", "ai_core.datastores", "ai_core.llm"]
+depends_on = ["ai_core.config", "ai_core.context", "ai_core.errors", "ai_core.observability", "ai_core.datastores", "ai_core.llm", "ai_core.embeddings"]
 
 [[modules]]
 path = "ai_core.tenancy"
@@ -60,7 +66,7 @@ depends_on = ["ai_core.config", "ai_core.context", "ai_core.errors", "ai_core.ob
 path = "ai_core.features"
 depends_on = [
     "ai_core.config", "ai_core.context", "ai_core.errors", "ai_core.observability",
-    "ai_core.datastores", "ai_core.llm", "ai_core.tenancy", "ai_core.governance",
+    "ai_core.datastores", "ai_core.llm", "ai_core.embeddings", "ai_core.tenancy", "ai_core.governance",
 ]
 
 # --- Transports and consumers -------------------------------------------------------------
@@ -95,6 +101,6 @@ depends_on = ["ai_core.config", "ai_core.container", "ai_core.context", "ai_core
 path = "ai_core.entrypoints"
 depends_on = [
     "ai_core.config", "ai_core.container", "ai_core.context", "ai_core.errors", "ai_core.observability",
-    "ai_core.datastores", "ai_core.llm", "ai_core.auth", "ai_core.tenancy", "ai_core.governance",
+    "ai_core.datastores", "ai_core.llm", "ai_core.embeddings", "ai_core.auth", "ai_core.tenancy", "ai_core.governance",
     "ai_core.ratelimit", "ai_core.features", "ai_core.api", "ai_core.mcp", "ai_core.agent", "ai_core.workers",
 ]

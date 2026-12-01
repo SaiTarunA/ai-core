@@ -18,31 +18,31 @@ from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 
 from ai_core.context import RequestContext
+from ai_core.embeddings.embedder import Embedder, EmbeddingOperation
 from ai_core.errors import UnreadableDocumentError
 from ai_core.features.documents.chunking import text_hash
 from ai_core.features.documents.constants import EMBEDDING_BATCH, EMBEDDING_CONCURRENCY, MAX_TOP_K, TOP_K
 from ai_core.features.documents.models import Chunk, IndexResult, Passage, ReadDocument
 from ai_core.features.documents.parsing import read_in_child
 from ai_core.features.documents.store import ChunkStore
-from ai_core.llm.gateway import LLMGateway, Operation
 
 log = logging.getLogger("ai_core.documents")
 
-EMBEDDING = Operation("document_embedding")  # chunks and questions, the same model for both
+EMBEDDING = EmbeddingOperation("document_embedding")  # chunks and questions, the same model for both
 
 Reader = Callable[[str, Path], Awaitable[ReadDocument]]
 
 
 class DocumentService:
-    def __init__(self, store: ChunkStore, llm: LLMGateway, *, reader: Reader = read_in_child) -> None:
+    def __init__(self, store: ChunkStore, embedder: Embedder, *, reader: Reader = read_in_child) -> None:
         self._store = store
-        self._llm = llm
+        self._embedder = embedder
         self._read = reader
 
     async def ensure_ready(self) -> None:
         """At startup: the index exists and was built for the configured embedding model."""
-        model = self._llm.embedding_model(EMBEDDING)
-        await self._store.ensure_ready(model.key, model.dimensions or 0)
+        model = self._embedder.model(EMBEDDING)
+        await self._store.ensure_ready(model.key, model.dimensions)
 
     async def index(
         self,
@@ -113,7 +113,7 @@ class DocumentService:
         self, ctx: RequestContext, *, document_id: str, revision: str, query: str, top_k: int = TOP_K
     ) -> list[Passage]:
         """The chunks of one revision of one document that best match `query`, best first."""
-        [vector] = await self._llm.embed(ctx, EMBEDDING, [query])
+        [vector] = await self._embedder.embed(ctx, EMBEDDING, [query], purpose="query")
         top_k = min(max(top_k, 1), MAX_TOP_K)
         return await self._store.search(ctx, document_id, revision, text=query, vector=vector, top_k=top_k)
 
@@ -146,7 +146,9 @@ class DocumentService:
             )
         vectors = {number: stored[old] for number, old in reuse.items() if old in stored}
         new = {c.content_hash: c for c in part if c.number not in vectors}
-        embedded = await self._llm.embed(ctx, EMBEDDING, [c.embedding_text for c in new.values()])
+        embedded = await self._embedder.embed(
+            ctx, EMBEDDING, [c.embedding_text for c in new.values()], purpose="document"
+        )
         by_hash = dict(zip(new, embedded, strict=True))
         for chunk in part:
             vectors.setdefault(chunk.number, by_hash.get(chunk.content_hash, []))

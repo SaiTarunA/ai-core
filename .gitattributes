@@ -1,3 +1,7 @@
 # Files used on Linux servers keep LF line endings, whatever the checkout platform.
 *.sh text eol=lf
 deploy/** text eol=lf
+# deploy.sh refuses CRLF in these too.
+uv.lock text eol=lf
+pyproject.toml text eol=lf
+.python-version text eol=lf
