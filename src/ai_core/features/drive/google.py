@@ -8,6 +8,7 @@ it does not exist or is hidden from them. Tokens, file names and contents are ne
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import re
 from datetime import datetime
@@ -113,7 +114,8 @@ class GoogleDrive:
             if file.size is not None and file.size > max_bytes:
                 raise FileTooLargeError(_too_large(max_bytes))
             url = f"{DRIVE_API}/files/{quote(file.file_id)}"
-            await self._save(token, url, {"alt": "media", "supportsAllDrives": "true"}, path, max_bytes, file)
+            params = {"alt": "media", "supportsAllDrives": "true"}
+            await self._save(token, url, params, path, max_bytes, file, resumable=True)
             assert file.filename is not None
             return Download(file.filename, partial=False)
         url = f"{DRIVE_API}/files/{quote(file.file_id)}/export"
@@ -136,24 +138,64 @@ class GoogleDrive:
         raise AssertionError("unreachable")
 
     async def _save(
-        self, token: str, url: str, params: dict[str, str], path: Path, max_bytes: int, file: DriveFile
+        self,
+        token: str,
+        url: str,
+        params: dict[str, str],
+        path: Path,
+        max_bytes: int,
+        file: DriveFile,
+        *,
+        resumable: bool = False,
     ) -> None:
+        """Stream the content into `path`, retried while Google is busy or the connection drops. A
+        cut-off download of an uploaded file resumes where it stopped (HTTP Range), then the whole
+        file is checked against its md5Checksum; one without a checksum, or an export (Google
+        cannot resume those), starts again from the first byte."""
+        resumable = resumable and file.md5_checksum is not None
+        received = 0  # bytes in `path` kept from a cut-off attempt
+        resumed = False
         for attempt in range(1, DRIVE_ATTEMPTS + 1):
+            headers = _auth(token)
+            if resumable:
+                headers["Accept-Encoding"] = "identity"  # ranges count the file's own bytes
+            if received:
+                headers["Range"] = f"bytes={received}-"
             try:
-                async with self._http.stream("GET", url, params=params, headers=_auth(token)) as response:
-                    if response.status_code == 200:
-                        await _write_capped(response, path, max_bytes)
-                        return
+                async with self._http.stream("GET", url, params=params, headers=headers) as response:
+                    start = _start(response, received)
+                    if start is not None:
+                        resumed = resumed or start > 0
+                        await _write_capped(response, path, max_bytes, start)
+                        break
                     await response.aread()
+                    if received and response.status_code in (206, 416):  # range not served: start over
+                        received = 0
+                        if attempt < DRIVE_ATTEMPTS:
+                            continue
+                        raise UpstreamUnavailableError()
                     if attempt < DRIVE_ATTEMPTS and _retryable(response):
                         await asyncio.sleep(attempt / 2)
                         continue
                     _raise_for(response, file.file_id)
             except httpx.TransportError:
+                if resumable and path.exists():
+                    received = path.stat().st_size
                 if attempt == DRIVE_ATTEMPTS:
                     log.warning("drive download failed", extra={"fields": {"file_id": file.file_id}})
                     raise UpstreamUnavailableError() from None
+                log.info(
+                    "drive download cut off, asking again",
+                    extra={"fields": {"file_id": file.file_id, "resume_from": received}},
+                )
                 await asyncio.sleep(attempt / 2)
+        if resumed and await asyncio.to_thread(_md5, path) != file.md5_checksum:
+            # The pieces do not make the file (it changed on Drive in between): read it again later.
+            log.warning(
+                "resumed drive download does not match its md5", extra={"fields": {"file_id": file.file_id}}
+            )
+            path.unlink(missing_ok=True)
+            raise UpstreamUnavailableError()
 
     async def _metadata(self, token: str, file_id: str) -> dict[str, Any]:
         params = {"fields": FILE_FIELDS, "supportsAllDrives": "true"}
@@ -220,15 +262,37 @@ def _json(response: httpx.Response) -> dict[str, Any]:
     return body if isinstance(body, dict) else {}
 
 
-async def _write_capped(response: httpx.Response, path: Path, max_bytes: int) -> None:
-    """Stream the body into `path` (replacing it), refusing more than `max_bytes`."""
-    total = 0
-    with path.open("wb") as out:
-        async for part in response.aiter_bytes(1024 * 1024):
+def _start(response: httpx.Response, received: int) -> int | None:
+    """Where this response's body goes in the file: 0 for the whole file, `received` for the rest
+    of it (206 from exactly there), None when it is not the content."""
+    if response.status_code == 200:
+        return 0
+    content_range = response.headers.get("Content-Range", "")
+    if response.status_code == 206 and received and content_range.startswith(f"bytes {received}-"):
+        return received
+    return None
+
+
+async def _write_capped(response: httpx.Response, path: Path, max_bytes: int, start: int = 0) -> None:
+    """Stream the body into `path` from byte `start` (0: replacing the file), refusing a file of
+    more than `max_bytes`. Each part is written as it arrives, so a cut-off download keeps it."""
+    total = start
+    with path.open("r+b" if start else "wb") as out:
+        out.seek(start)
+        out.truncate()
+        async for part in response.aiter_bytes():
             total += len(part)
             if total > max_bytes:
                 raise FileTooLargeError(_too_large(max_bytes))
             out.write(part)
+
+
+def _md5(path: Path) -> str:
+    digest = hashlib.md5(usedforsecurity=False)
+    with path.open("rb") as content:
+        for block in iter(lambda: content.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def _drive_file(body: dict[str, Any]) -> DriveFile:

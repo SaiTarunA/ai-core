@@ -3,8 +3,9 @@ answers become ai-core's errors."""
 
 from __future__ import annotations
 
+import hashlib
 import json
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs
@@ -190,6 +191,76 @@ async def test_past_googles_export_limit_a_sheet_is_its_first_sheet_as_csv(tmp_p
     download = await _client(handler).download("t", sheet, tmp_path / "f", max_bytes=100)
 
     assert (download.filename, download.partial) == ("Budget.csv", True)
+
+
+class _CutOff(httpx.AsyncByteStream):
+    """A body that stops part way, as a dropped connection does."""
+
+    def __init__(self, sent: bytes) -> None:
+        self._sent = sent
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield self._sent
+        raise httpx.ReadError("connection dropped")
+
+
+CONTENT = b"%PDF the whole report"
+UPLOADED = _file(
+    file_id="pdf_1234567890",
+    name="Report.pdf",
+    mime_type="application/pdf",
+    md5_checksum=hashlib.md5(CONTENT, usedforsecurity=False).hexdigest(),
+    size=len(CONTENT),
+)
+
+
+def _ranged(request: httpx.Request, content: bytes = CONTENT) -> httpx.Response:
+    """Google's answer to a Range request on alt=media."""
+    start = int(request.headers["Range"].removeprefix("bytes=").rstrip("-"))
+    content_range = f"bytes {start}-{len(content) - 1}/{len(content)}"
+    return httpx.Response(206, content=content[start:], headers={"Content-Range": content_range})
+
+
+async def test_a_cut_off_download_resumes_where_it_stopped(tmp_path: Path) -> None:
+    calls: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "Range" not in request.headers:
+            return httpx.Response(200, stream=_CutOff(CONTENT[:9]))
+        return _ranged(request)
+
+    await _client(handler, calls).download("t", UPLOADED, tmp_path / "f", max_bytes=100)
+
+    assert (tmp_path / "f").read_bytes() == CONTENT
+    assert [call.headers.get("Range") for call in calls] == [None, "bytes=9-"]
+    assert calls[0].headers["Accept-Encoding"] == "identity"
+
+
+async def test_a_range_google_does_not_serve_gets_the_whole_file_again(tmp_path: Path) -> None:
+    answers = [httpx.Response(200, stream=_CutOff(CONTENT[:9])), httpx.Response(200, content=CONTENT)]
+    await _client(lambda request: answers.pop(0)).download("t", UPLOADED, tmp_path / "f", max_bytes=100)
+    assert (tmp_path / "f").read_bytes() == CONTENT
+
+
+async def test_a_resumed_download_that_does_not_match_its_md5_is_dropped(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "Range" not in request.headers:
+            return httpx.Response(200, stream=_CutOff(CONTENT[:9]))
+        return _ranged(request, b"%PDF the file changed meanwhile")  # edited on Drive in between
+
+    with pytest.raises(UpstreamUnavailableError):
+        await _client(handler).download("t", UPLOADED, tmp_path / "f", max_bytes=100)
+    assert not (tmp_path / "f").exists()
+
+
+async def test_a_cut_off_export_starts_again_from_the_first_byte(tmp_path: Path) -> None:
+    calls: list[httpx.Request] = []
+    answers = [httpx.Response(200, stream=_CutOff(b"PK..")), httpx.Response(200, content=b"PK.. whole")]
+
+    await _client(lambda request: answers.pop(0), calls).download("t", _file(), tmp_path / "f", max_bytes=100)
+
+    assert (tmp_path / "f").read_bytes() == b"PK.. whole"
+    assert [call.headers.get("Range") for call in calls] == [None, None]
 
 
 async def test_a_download_the_owner_disabled_is_refused(tmp_path: Path) -> None:
