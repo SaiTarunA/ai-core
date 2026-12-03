@@ -17,6 +17,17 @@ Where lines go:
 
 Lines are formatted in the calling thread (so the request's ids are right) and written by a
 background thread, so a slow disk never blocks a request.
+
+User content never reaches the log (docs/google_drive/README.md §5: Drive files, their names,
+messages, replies):
+- our lines carry ids, counts, sizes and timings only (tests/test_content_not_logged.py);
+- below WARNING, only ai-core's own lines and the server's are written (`_VERBOSE_LOGGERS`), whatever
+  AI_CORE_LOG_LEVEL says or a library sets for itself (e.g. OPENAI_LOG=debug): libraries log request
+  and response bodies, SQL and result rows at debug or info (the model SDKs' request options,
+  OpenSearch bodies, SQLAlchemy rows...), and a new dependency is covered without a list to update;
+- a traceback keeps its frames and exception types, but only ai-core's own error messages
+  (AICoreError: written for users, never with their content): a library's message can hold values
+  (pydantic's input, a decode error's text), so it is left out.
 """
 
 from __future__ import annotations
@@ -26,8 +37,10 @@ import json
 import logging
 import logging.handlers
 import queue
+import traceback
 from contextvars import ContextVar, Token
 from pathlib import Path
+from types import TracebackType
 from typing import Any
 
 from ai_core.context import RequestContext
@@ -36,6 +49,10 @@ FORMAT = "%(asctime)s - pid:%(process)d - %(levelname)s - [%(name)s:%(lineno)d].
 
 # Server and framework loggers that come with their own handlers: their lines go through ours.
 _FRAMEWORK_LOGGERS = ("uvicorn", "uvicorn.error", "uvicorn.access", "gunicorn.error", "gunicorn.access")
+# Below WARNING, only these loggers' lines are written: ai-core's own (ids, counts, sizes, timings)
+# and the server's. Every library's debug and info lines can hold user content (request and response
+# bodies, SQL rows, tool payloads), so only their warnings and errors are (module docstring).
+_VERBOSE_LOGGERS = frozenset({"ai_core", "uvicorn", "gunicorn"})
 
 _log_context: ContextVar[dict[str, str] | None] = ContextVar("ai_core_log_context", default=None)
 _listener: logging.handlers.QueueListener | None = None
@@ -65,10 +82,20 @@ def _value(value: Any) -> str:
 
 
 class TextFormatter(logging.Formatter):
-    """`FORMAT`, then ` | key=value ...` with the request's ids and the call's fields."""
+    """`FORMAT`, then ` | key=value ...` with the request's ids and the call's fields. Tracebacks
+    without library exception messages (module docstring)."""
 
     def __init__(self) -> None:
         super().__init__(FORMAT)
+
+    def formatException(  # noqa: N802 (logging's name)
+        self,
+        ei: tuple[type[BaseException], BaseException, TracebackType | None] | tuple[None, None, None],
+    ) -> str:
+        exc = ei[1]
+        if exc is None:
+            return super().formatException(ei)
+        return "\n".join(_redacted_traceback(exc))
 
     def formatMessage(self, record: logging.LogRecord) -> str:  # noqa: N802 (logging's name)
         # The message itself cannot add lines either (a value logged inside it, say).
@@ -81,6 +108,47 @@ class TextFormatter(logging.Formatter):
         if pairs:
             line += " | " + " ".join(f"{key}={_value(value)}" for key, value in pairs.items())
         return line
+
+
+def _redacted_traceback(exc: BaseException, seen: set[int] | None = None) -> list[str]:
+    """Like Python's traceback (chained causes, then frames, then the exception), with each
+    exception named by its type only, except ai-core's own errors, whose messages are kept."""
+    seen = seen if seen is not None else set()
+    seen.add(id(exc))
+    lines: list[str] = []
+    cause, context = exc.__cause__, exc.__context__
+    if cause is not None and id(cause) not in seen:
+        lines += _redacted_traceback(cause, seen)
+        lines += ["", "The above exception was the direct cause of the following exception:", ""]
+    elif context is not None and not exc.__suppress_context__ and id(context) not in seen:
+        lines += _redacted_traceback(context, seen)
+        lines += ["", "During handling of the above exception, another exception occurred:", ""]
+    if exc.__traceback__ is not None:
+        lines.append("Traceback (most recent call last):")
+        lines += [line.rstrip("\n") for line in traceback.format_tb(exc.__traceback__)]
+    kind = type(exc)
+    name = kind.__qualname__ if kind.__module__ == "builtins" else f"{kind.__module__}.{kind.__qualname__}"
+    if _is_ai_core_error(kind):
+        lines.append(f"{name}: {getattr(exc, 'message', '')}")
+    else:
+        lines.append(f"{name} (message not logged)")
+    for number, inner in enumerate(getattr(exc, "exceptions", None) or (), 1):  # exception groups
+        if isinstance(inner, BaseException) and id(inner) not in seen:
+            lines.append(f"+-- sub-exception {number}:")
+            lines += ["|   " + line for line in _redacted_traceback(inner, seen)]
+    return lines
+
+
+def _is_ai_core_error(kind: type[BaseException]) -> bool:
+    """An ai_core.errors.AICoreError (by name: this module may not import ai_core.errors)."""
+    return any(base.__module__ == "ai_core.errors" and base.__name__ == "AICoreError" for base in kind.mro())
+
+
+class _LibraryFilter(logging.Filter):
+    """Drops lines below WARNING from every logger but `_VERBOSE_LOGGERS`, whatever its level."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return record.levelno >= logging.WARNING or record.name.split(".", 1)[0] in _VERBOSE_LOGGERS
 
 
 class _FormattingQueueHandler(logging.handlers.QueueHandler):
@@ -116,6 +184,7 @@ def configure_logging(
     records: queue.SimpleQueue[logging.LogRecord] = queue.SimpleQueue()
     front = _FormattingQueueHandler(records)
     front.setFormatter(TextFormatter())
+    front.addFilter(_LibraryFilter())
 
     root = logging.getLogger()
     root.handlers[:] = [front]

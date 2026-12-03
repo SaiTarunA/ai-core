@@ -65,6 +65,16 @@ class UpstreamUnavailableError(AICoreError):
     default_hint = "Retry shortly."
 
 
+class ServerBusyError(AICoreError):
+    """This server cannot take the work now (e.g. no disk space left for a file's download)."""
+
+    code = "server_busy"
+    http_status = 503
+    retryable = True
+    default_message = "The server is busy."
+    default_hint = "Try again in a few minutes."
+
+
 class DatastoreError(AICoreError):
     """A query failed for a reason retrying will not fix (bad SQL, constraint violation).
 

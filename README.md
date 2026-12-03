@@ -10,8 +10,8 @@ feature end to end (queries, permissions, model calls, REST routes, streaming, t
 - Architecture and decisions: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
 - How a service (v1: the Node backend) authenticates to ai-core: [`docs/USER_TOKENS.md`](docs/USER_TOKENS.md)
 - Deploying to a server (layout, logs): [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md)
-- Google Drive files in chats (summary, custom prompt): [`docs/DRIVE.md`](docs/DRIVE.md); the
-  frontend contract: [`docs/drive/FRONTEND_API.md`](docs/drive/FRONTEND_API.md)
+- Google Drive files in chats (summary, custom prompt): [`docs/google_drive/README.md`](docs/google_drive/README.md); the
+  frontend contract: [`docs/google_drive/FRONTEND_API.md`](docs/google_drive/FRONTEND_API.md)
 
 ## Setup
 
@@ -19,7 +19,7 @@ Requires Python 3.11+ and [uv](https://docs.astral.sh/uv/).
 
     uv sync
     cp .env.example .env                              # common to every process, no secrets
-    cp .env.api.example .env.api                      # api process only
+    cp .env.api.example .env.api                      # api process and scheduled jobs
     uv run python scripts/dev_user_token.py keygen    # local key pair standing in for Node;
                                                       # put the printed line in .env.api
 
@@ -58,4 +58,4 @@ seconds.
 | Emergency: one model for everything | `AI_CORE_LLM__FORCE_MODEL` in `.env.api` |
 | Log file folder (unset: console) | `AI_CORE_LOG_DIR` in `.env` |
 | OpenSearch, Google Drive (required outside local) | `AI_CORE_OPENSEARCH__...`, `AI_CORE_GOOGLE__...` in `.env.api` |
-| Document reading, chunking and search tuning; Drive limits | `src/ai_core/features/documents/constants.py`, `src/ai_core/features/drive/constants.py` |
+| Document reading, chunking and search tuning; Drive limits | `src/ai_core/features/google_drive/documents/constants.py`, `src/ai_core/features/google_drive/constants.py` |

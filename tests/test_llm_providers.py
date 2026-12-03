@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace as NS
 from typing import Any
 
@@ -19,7 +20,7 @@ from ai_core.llm.providers.anthropic_provider import AnthropicProvider
 from ai_core.llm.providers.base import ProviderRequest
 from ai_core.llm.providers.openai_provider import OpenAIProvider
 from ai_core.llm.tools import ToolSpec
-from ai_core.llm.types import Message, ProviderState, StreamCompleted, TextDelta, ToolCall, Usage
+from ai_core.llm.types import FileInput, Message, ProviderState, StreamCompleted, TextDelta, ToolCall, Usage
 
 
 class Lookup(BaseModel):
@@ -364,3 +365,86 @@ async def test_anthropic_counts_tokens_with_the_api() -> None:
     provider = AnthropicProvider(NS(messages=_Counting()))  # type: ignore[arg-type]
     assert await provider.count_tokens(get_model("claude-sonnet-5-5"), "hello") == 57
     assert calls == [{"model": "claude-sonnet-5-5", "messages": [{"role": "user", "content": "hello"}]}]
+
+
+# --- Files (Anthropic's Files API) -------------------------------------------------------------
+
+PDF = FileInput("file_abc", "anthropic")
+
+
+def test_anthropic_sends_a_files_documents_before_the_text() -> None:
+    request = _request("claude-haiku-5-5", messages=(Message.user("Summarise it.", files=(PDF,)),), tools=())
+    [message] = anthropic_provider.request_kwargs(request)["messages"]
+    assert message == {
+        "role": "user",
+        "content": [
+            {"type": "document", "source": {"type": "file", "file_id": "file_abc"}},
+            {"type": "text", "text": "Summarise it."},
+        ],
+    }
+
+
+def test_a_file_uploaded_to_another_provider_is_refused() -> None:
+    other = FileInput("file-x", "openai")
+    request = _request("claude-haiku-5-5", messages=(Message.user("Summarise it.", files=(other,)),))
+    with pytest.raises(LLMError):
+        anthropic_provider.request_kwargs(request)
+
+
+def test_openai_never_answers_without_a_file_it_was_sent() -> None:
+    request = _request("gpt-6-luna", messages=(Message.user("Summarise it.", files=(PDF,)),))
+    with pytest.raises(LLMError):
+        openai_provider.request_kwargs(request)
+
+
+async def test_openai_takes_no_files(tmp_path: Path) -> None:
+    provider = _openai(_FakeOpenAIResponses())
+    assert provider.supports_files is False
+    with pytest.raises(LLMError):
+        await provider.upload_file(
+            tmp_path / "f", filename="document.pdf", media_type="application/pdf", expires_in_seconds=3600
+        )
+
+
+class _FakeFiles:
+    def __init__(self, delete_error: Exception | None = None) -> None:
+        self.uploaded: list[dict[str, Any]] = []
+        self.deleted: list[str] = []
+        self._delete_error = delete_error
+
+    async def upload(self, **kwargs: Any) -> NS:
+        name, handle, media_type = kwargs["file"]
+        self.uploaded.append({**kwargs, "file": (name, handle.read(), media_type)})  # an open file
+        return NS(id="file_011")
+
+    async def delete(self, file_id: str) -> NS:
+        if self._delete_error is not None:
+            raise self._delete_error
+        self.deleted.append(file_id)
+        return NS(id=file_id)
+
+
+async def test_anthropic_streams_the_file_with_an_expiry_and_deletes(tmp_path: Path) -> None:
+    files = _FakeFiles()
+    provider = AnthropicProvider(NS(files=files))  # type: ignore[arg-type]
+    (tmp_path / "file").write_bytes(b"%PDF-1.4")
+    file_id = await provider.upload_file(
+        tmp_path / "file", filename="document.pdf", media_type="application/pdf", expires_in_seconds=3600
+    )
+    await provider.delete_file(file_id)
+    assert file_id == "file_011" and provider.supports_files
+    assert files.uploaded == [
+        {"file": ("document.pdf", b"%PDF-1.4", "application/pdf"), "expires_in_seconds": 3600}
+    ]
+    assert files.deleted == ["file_011"]
+
+
+async def test_deleting_a_file_already_gone_is_not_an_error() -> None:
+    gone = _status_error(anthropic.NotFoundError, 404, anthropic)
+    await AnthropicProvider(NS(files=_FakeFiles(delete_error=gone))).delete_file("file_011")  # type: ignore[arg-type]
+
+
+async def test_a_failed_delete_is_reported() -> None:
+    busy = _status_error(anthropic.InternalServerError, 500, anthropic)
+    with pytest.raises(UpstreamUnavailableError):
+        await AnthropicProvider(NS(files=_FakeFiles(delete_error=busy))).delete_file("file_011")  # type: ignore[arg-type]

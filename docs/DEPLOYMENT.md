@@ -8,10 +8,11 @@ named below, so check those for the current numbers.
 | File | Sets |
 |---|---|
 | [`deploy/systemd/ai-core-api.service`](../deploy/systemd/ai-core-api.service) | the service: user, sandbox, folders it may write (logs, cache), start/stop/restart limits, memory limit |
+| [`ai-core-drive-retention.service`](../deploy/systemd/ai-core-drive-retention.service) + [`.timer`](../deploy/systemd/ai-core-drive-retention.timer) | the Drive retention job: when it runs, its time limit, its sandbox |
 | [`deploy/gunicorn.conf.py`](../deploy/gunicorn.conf.py) | workers: heartbeat timeout, time to finish requests on stop, keep-alive, request size limits |
 | [`deploy/logrotate.conf`](../deploy/logrotate.conf) + [`ai-core-logrotate.timer`](../deploy/systemd/ai-core-logrotate.timer) | log rotation: when, how many days kept, compression; how often it runs |
 | [`deploy/deploy.sh`](../deploy/deploy.sh) | what a deploy checks and does |
-| `/etc/ai-core/.env`, `.env.api` (from [`.env.example`](../.env.example), [`.env.api.example`](../.env.api.example)) | per-server values: environment, log level, address, worker count, databases, keys |
+| `/etc/ai-core/.env`, `.env.api` (from [`.env.example`](../.env.example), [`.env.api.example`](../.env.api.example)) | per-server values: environment, log level, address, worker count, databases, keys, retention period |
 | [`src/ai_core/datastores/mysql.py`](../src/ai_core/datastores/mysql.py) | MySQL pool sizes |
 
 ## Layout
@@ -63,6 +64,45 @@ access to home folders or devices, private `/tmp`, writes only to its log and ca
 network limited to IPv4/IPv6/Unix sockets, and a system-call allow-list. Oracle Linux 8
 (systemd 239) ignores the few newer settings, with a warning in the journal.
 
+**Encrypted disks (Google's user data policy, docs/google_drive/README.md §5):** the disks holding `/tmp`,
+OpenSearch and MySQL must be encrypted (LUKS, or the cloud provider's volume encryption): Drive
+files are downloaded to `/tmp` while they are read, and their text is kept in OpenSearch and MySQL.
+Encryption, not overwriting, is what makes deleted bytes unreadable on SSDs. `/tmp` needs
+`AI_CORE_WORKERS` × 512 MB free: the api process warns at startup when it has less, and a full
+`/tmp` answers 503 `server_busy` (retryable).
+
+**TLS to the datastores (required outside local; the api process refuses to start otherwise):**
+- MySQL: `AI_CORE_MYSQL__<NAME>__SSL_CA` per database, the CA that signed the servers'
+  certificates. Certificates must name the host or IP ai-core connects to (the host name is
+  checked). On the servers: `require_secure_transport=ON`, and `REQUIRE SSL` on the ai-core user.
+- OpenSearch: `https://` hosts only, certificates verified (`AI_CORE_OPENSEARCH__CA_CERTS` for a
+  private CA).
+
+**OpenSearch merges:** ai-core force-merges the documents index to purge deleted chunks (after a
+user disconnects Drive, and after each retention run; docs/google_drive/README.md §5). Each rewrites the segments
+holding deleted chunks: disk I/O on the cluster, with free disk for a segment's copy while it runs.
+A deleted chunk stays until the shard copies' retention leases pass it (about 30 s), or up to
+12 h (`index.soft_deletes.retention_lease.period`) while a replica is offline: keep replicas up.
+
+**Retention job:** `ai-core-drive-retention.timer` starts `ai-core-drive-retention.service` every
+6 hours (plus up to 15 minutes at random), on every server: `python -m
+ai_core.entrypoints.drive_retention`, one run, then it exits (installed and enabled by
+`deploy.sh`). Two runs at once are harmless: a second delete matches nothing. It reads the
+api's files, `/etc/ai-core/.env` and `.env.api`, and uses only their MySQL, OpenSearch and
+`AI_CORE_DRIVE_RETENTION_DAYS` settings. A failed run exits with status 1 (the unit shows as failed; the next run tries again)
+and logs "drive retention run failed"; each run logs "drive retention run" with the number of
+files deleted. Alert on a failed unit, or on no "drive retention run" line for 12 hours. That line
+and the timer's journal are the evidence of scheduled deletion for Google's review.
+
+```bash
+systemctl list-timers ai-core-drive-retention.timer   # last and next run
+systemctl start ai-core-drive-retention               # a run now (waits for it to finish)
+journalctl -u ai-core-drive-retention -n 20           # runs: started, finished, failed
+```
+
+**Backups of MySQL and OpenSearch** keep Drive data too: keep them at most as long as
+`AI_CORE_DRIVE_RETENTION_DAYS` (30), or state the backup period in the privacy policy.
+
 ## First install (once per server)
 
 1. **uv** (installs Python and the dependencies; used by root only):
@@ -77,8 +117,10 @@ network limited to IPv4/IPv6/Unix sockets, and a system-call allow-list. Oracle 
 3. **The release** in `/opt/ai-core` (see Layout), owned by root and writable by no one else:
    `chown -R root:root /opt/ai-core` and `chmod -R go-w /opt/ai-core`.
 4. **Configuration:** copy `/opt/ai-core/.env.example` and `.env.api.example` to
-   `/etc/ai-core/.env` and `/etc/ai-core/.env.api`, fill them in there (on servers:
-   `AI_CORE_ENVIRONMENT=production`, `AI_CORE_BIND`, `AI_CORE_WORKERS`), then
+   `/etc/ai-core/.env` and `.env.api`, fill them in there (on servers:
+   `AI_CORE_ENVIRONMENT=production`, `AI_CORE_BIND`, `AI_CORE_WORKERS`, and at least one of
+   `AI_CORE_LLM__OPENAI_API_KEY` and `AI_CORE_LLM__ANTHROPIC_API_KEY`, and for Google Drive
+   `AI_CORE_EMBEDDINGS__OPENAI_API_KEY`; see `.env.api.example` for what works with each), then
    `chown root:ai-core /etc/ai-core/.env*` and `chmod 0640 /etc/ai-core/.env*`.
 5. **Deploy** (below). It installs and enables the systemd units, so the service also starts on
    boot.
@@ -102,7 +144,7 @@ silently fixing it.
 `deploy.sh` checks the release, installs exactly the locked dependencies (`uv.lock`), checks
 `/etc/ai-core` against the new code (a configuration it rejects leaves the service stopped,
 with the reason), installs the systemd units and the logrotate config from the release,
-starts the service and waits for `/health`. Rollback: put the previous release back and run it
+starts the service and the timers (log rotation, Drive retention) and waits for `/health`. Rollback: put the previous release back and run it
 again.
 
 ```bash

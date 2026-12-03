@@ -11,10 +11,17 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from fastmcp.server.auth.providers.jwt import RSAKeyPair
 from pydantic import ValidationError
 
-from ai_core.config import ApiSettings, env_files
+from ai_core.config import ApiSettings, JobSettings, env_files, get_job_settings
 from tests.conftest import NODE_KEY, public_pem
 
 GOOGLE = {"client_id": "id", "client_secret": "s", "token_encryption_keys": ["k"]}
+MYSQL = {
+    "primary_hosts": ["p1"],
+    "replica_hosts": ["r1"],
+    "user": "u",
+    "password": "p",
+    "database": "streams",
+}
 
 
 def _key(public_key: str, issuer: str = "streams-node") -> dict[str, str]:
@@ -29,6 +36,13 @@ def _key(public_key: str, issuer: str = "streams-node") -> dict[str, str]:
         pytest.param({"user_token_max_lifetime_seconds": 300}, id="lifetime-over-60s"),
         pytest.param({"opensearch": None}, id="no-opensearch"),
         pytest.param({"google": None}, id="no-google"),
+        pytest.param({"mysql": {"streams": MYSQL}}, id="mysql-without-tls"),
+        pytest.param({"opensearch": {"hosts": ["http://search-1:9200"]}}, id="opensearch-http"),
+        pytest.param({"opensearch": {"hosts": ["search-1:9200"]}}, id="opensearch-no-scheme"),
+        pytest.param(
+            {"opensearch": {"hosts": ["https://search-1:9200"], "verify_certs": False}}, id="unverified"
+        ),
+        pytest.param({"user_token_keys": {"k1": _key(public_pem(NODE_KEY), "system:x")}}, id="system-issuer"),
     ],
 )
 def test_api_settings_rules_outside_local(overrides: dict, monkeypatch) -> None:
@@ -37,6 +51,7 @@ def test_api_settings_rules_outside_local(overrides: dict, monkeypatch) -> None:
         "user_token_keys": {"k1": _key(public_pem(NODE_KEY))},
         "opensearch": {"hosts": ["https://search-1:9200"]},
         "google": GOOGLE,
+        "mysql": {"streams": {**MYSQL, "ssl_ca": "/etc/ai-core/mysql-ca.pem"}},
     }
     ApiSettings(environment="production", **valid)  # the baseline is accepted
     with pytest.raises(ValidationError):
@@ -142,3 +157,55 @@ def test_every_server_environment_gets_the_strict_rules(environment: str, monkey
 def test_unknown_environment_is_rejected() -> None:
     with pytest.raises(ValidationError):
         ApiSettings(environment="qa")
+
+
+# --- Scheduled jobs (JobSettings: MySQL and OpenSearch only) -----------------------------------
+JOB_BASELINE = {
+    "mysql": {"streams": {**MYSQL, "ssl_ca": "/etc/ai-core/mysql-ca.pem"}},
+    "opensearch": {"hosts": ["https://search-1:9200"]},
+}
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        pytest.param({"mysql": {}}, id="no-mysql"),
+        pytest.param({"opensearch": None}, id="no-opensearch"),
+        pytest.param({"mysql": {"streams": MYSQL}}, id="mysql-without-tls"),
+        pytest.param({"opensearch": {"hosts": ["http://search-1:9200"]}}, id="opensearch-http"),
+        pytest.param(
+            {"opensearch": {"hosts": ["https://search-1:9200"], "verify_certs": False}}, id="unverified"
+        ),
+        pytest.param({"drive_retention_days": 0}, id="no-retention-period"),
+    ],
+)
+def test_job_settings_rules_outside_local(overrides: dict) -> None:
+    JobSettings(environment="production", **JOB_BASELINE)  # the baseline is accepted
+    with pytest.raises(ValidationError):
+        JobSettings(environment="production", **{**JOB_BASELINE, **overrides})
+
+
+def test_the_jobs_need_mysql_and_opensearch_also_locally() -> None:
+    with pytest.raises(ValidationError, match="AI_CORE_OPENSEARCH__"):
+        JobSettings(environment="local", mysql=JOB_BASELINE["mysql"])
+
+
+def test_the_jobs_read_env_api_and_keep_only_their_fields(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("AI_CORE_CONFIG_DIR", str(tmp_path))
+    monkeypatch.delenv("AI_CORE_DRIVE_RETENTION_DAYS", raising=False)
+    (tmp_path / ".env.api").write_text(
+        'AI_CORE_DRIVE_RETENTION_DAYS=14\nAI_CORE_OPENSEARCH__HOSTS=["http://search:9200"]\n'
+        'AI_CORE_MYSQL__STREAMS__PRIMARY_HOSTS=["p1"]\nAI_CORE_MYSQL__STREAMS__REPLICA_HOSTS=["r1"]\n'
+        "AI_CORE_MYSQL__STREAMS__USER=u\nAI_CORE_MYSQL__STREAMS__PASSWORD=p\nAI_CORE_MYSQL__STREAMS__DATABASE=streams\n"
+        "AI_CORE_LLM__OPENAI_API_KEY=sk-test\nAI_CORE_GOOGLE__CLIENT_SECRET=secret\n"
+    )
+    get_job_settings.cache_clear()
+    try:
+        settings = get_job_settings()
+    finally:
+        get_job_settings.cache_clear()
+
+    assert settings.drive_retention_days == 14
+    assert settings.opensearch is not None and settings.opensearch.hosts == ["http://search:9200"]
+    assert settings.mysql["streams"].primary_hosts == ["p1"]
+    assert not hasattr(settings, "llm") and not hasattr(settings, "google")  # the api's secrets: not kept

@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import ssl
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -60,8 +61,11 @@ def create_engine_for_host(config: MySQLDatabase, host: str) -> AsyncEngine:
         host=host,
         database=config.database,
     )
+    # TLS when a CA is set (required outside local, config.py): the certificate and host name checked.
+    connect_args = {"ssl": ssl.create_default_context(cafile=config.ssl_ca)} if config.ssl_ca else {}
     return create_async_engine(
         url,
+        connect_args=connect_args,
         pool_size=max(config.connection_limit, MIN_POOL_SIZE),
         max_overflow=MAX_OVERFLOW,
         pool_timeout=config.connect_timeout,

@@ -233,7 +233,7 @@ All four must pass. Then check:
 - **Redis** (`datastores/redis.py`, `keys.py`): not wired yet. It is added when the first feature
   needs it; ask before adding a client of your own.
 - **OpenSearch**: an index store subclasses `TenantIndex` (`datastores/tenant_index.py`), as a
-  repository subclasses `TenantRepository`; see `features/documents/store.py`. The feature owns
+  repository subclasses `TenantRepository`; see `features/google_drive/documents/chunk_store.py`. The feature owns
   the index name, mapping and pipeline; `TenantIndex` adds the site to everything.
 - **Conversation history** across requests: not decided yet.
 - **MCP tools** for the in-app agent: the server works, but has no tools yet. See AGENTS.md,

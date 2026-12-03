@@ -1,0 +1,14 @@
+# Runs ai-core-drive-retention.service every 6 hours (00:00, 06:00, 12:00, 18:00, plus a random delay
+# of up to 15 minutes, so servers rarely run it at the same moment; two runs at once are harmless).
+# Persistent: a run missed while the server was down starts at boot.
+
+[Unit]
+Description=Run the ai-core Drive retention job every 6 hours
+
+[Timer]
+OnCalendar=*-*-* 00/6:00:00
+RandomizedDelaySec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

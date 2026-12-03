@@ -80,20 +80,16 @@ async def open_resources(settings: ApiSettings) -> Resources:
     mysql = MySQL(settings.mysql, retry_count=settings.mysql_failover_retry_count)
     await mysql.check_connections()
     billing = BillingRecorder(BillingRepository(mysql))
-    require_providers = settings.environment != "local"
+    require_a_provider = settings.environment != "local"  # one model key is enough to start
     llm = LLMGateway(
         build_llm_providers(settings.llm),
         billing,
         settings.llm,
         load_model_choices(),
-        require_providers=require_providers,
+        require_a_provider=require_a_provider,
     )
-    embedder = Embedder(
-        build_embedding_providers(settings.embeddings),
-        billing,
-        load_embedding_choices(),
-        require_providers=require_providers,
-    )
+    # Without its key the embedder still starts: it says so, and embedding calls answer 503.
+    embedder = Embedder(build_embedding_providers(settings.embeddings), billing, load_embedding_choices())
     opensearch = None
     if settings.opensearch is not None:
         opensearch = OpenSearch(settings.opensearch)

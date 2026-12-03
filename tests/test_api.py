@@ -5,6 +5,8 @@ from __future__ import annotations
 import pytest
 from fastapi.testclient import TestClient
 
+from ai_core.api.routes.drive_data import drive_data_service
+from ai_core.context import RequestContext
 from ai_core.entrypoints.api import app
 from tests.conftest import auth_header, user_token
 
@@ -61,3 +63,28 @@ def test_api_docs_disabled_by_default() -> None:
     with TestClient(app) as client:
         assert client.get("/docs").status_code == 404
         assert client.get("/openapi.json").status_code == 404
+
+
+class _DriveData:
+    def __init__(self) -> None:
+        self.callers: list[RequestContext] = []
+
+    async def delete_user_data(self, ctx: RequestContext) -> int:
+        self.callers.append(ctx)
+        return 3
+
+
+def test_drive_data_is_deleted_for_the_user_in_the_token() -> None:
+    service = _DriveData()
+    app.dependency_overrides[drive_data_service] = lambda: service
+    try:
+        with TestClient(app) as client:
+            response = client.delete(
+                "/v1/drive_data", headers=auth_header(user_token(sub="12345", site_id="77"))
+            )
+            refused = client.delete("/v1/drive_data")
+    finally:
+        app.dependency_overrides.clear()
+    assert response.status_code == 200 and response.json() == {"status": 200, "deleted_files": 3}
+    assert [(c.site_id, c.archive_id) for c in service.callers] == [("77", "12345")]
+    assert refused.status_code == 401

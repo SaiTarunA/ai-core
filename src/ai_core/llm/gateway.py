@@ -1,8 +1,12 @@
 """The single entry point every feature uses to call a model.
 
 A feature names an `Operation` ("chat_summary") and calls `gateway.generate(ctx, operation, ...)`
-or `gateway.stream(...)`. How the operation calls a model (model, limits, effort, web search) is
-defined only in `llm/operations.toml`: `[defaults]` plus the operation's own entry, with
+or `gateway.stream(...)`. A file the model should read as it is (a PDF, a text file) is uploaded
+with `async with gateway.attach_file(operation, path, media_type=...) as file:` and sent in
+`Message.user(text, files=(file,))`; the upload is deleted when the block ends.
+
+How the operation calls a model (model, limits, effort, web search) is defined only in
+`llm/operations.toml`: `[defaults]` plus the operation's own entry, with
 `AI_CORE_LLM__FORCE_MODEL` as an emergency switch for the model of every operation (see
 llm/choices.py). Embedding models are not here: `embeddings/` (Embedder). The
 gateway calls the provider and records usage for EVERY call, including a stream cut off before it
@@ -14,23 +18,27 @@ stop reason, duration.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
 import time
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any, Protocol
 
 from ai_core.config import LLMSettings
 from ai_core.context import RequestContext
-from ai_core.errors import InputSizeError, LLMError, NotFoundError
+from ai_core.errors import InputSizeError, LLMError, NotFoundError, UpstreamUnavailableError
 from ai_core.llm.catalog import ModelSpec, ReasoningPlan, get_model
 from ai_core.llm.choices import ModelChoices
 from ai_core.llm.providers.base import LLMProvider, ProviderRequest
 from ai_core.llm.tools import ToolSpec
 from ai_core.llm.types import (
     Conversation,
+    FileInput,
     LLMResponse,
     Message,
     StreamCompleted,
@@ -44,6 +52,12 @@ log = logging.getLogger("ai_core.llm")
 # Below this, there is too little text to work with (DEFAULT_OPENAI_MIN_OUTPUT_TOKENS before).
 MIN_INPUT_TOKENS = 30
 _OPERATION_NAME = re.compile(r"^[a-z][a-z0-9_]{0,29}$")  # ai_billing_info.ai_operation_type is 30 chars
+# An uploaded file is deleted as soon as its call is done; if that delete fails (or the process dies
+# first), the provider deletes it after this long (Anthropic's shortest expiry).
+FILE_EXPIRY_SECONDS = 3600
+# What a file may be sent as, and the name it is uploaded under: never the user's file name.
+_UPLOAD_NAMES = {"application/pdf": "document.pdf", "text/plain": "document.txt"}
+ATTACHABLE_MEDIA_TYPES = frozenset(_UPLOAD_NAMES)
 
 
 # Every Operation created so far (features create theirs when imported, before startup checks).
@@ -87,15 +101,17 @@ class LLMGateway:
         settings: LLMSettings,
         choices: ModelChoices,
         *,
-        require_providers: bool = True,
+        require_a_provider: bool = True,
     ) -> None:
-        """`require_providers`: fail at startup when a configured model's provider has no API key
-        (outside local; locally it is only logged, so the app runs without keys)."""
+        """`require_a_provider`: fail at startup when no provider has an API key (outside local;
+        locally the app also runs without keys). One provider is enough: an operation whose model's
+        provider has no key uses its `fallback_model` (operations.toml), and one with no usable
+        model is logged at startup and answers 503 upstream_unavailable when called."""
         self._providers = dict(providers)
         self._recorder = recorder
         self._settings = settings
         self._choices = choices
-        self._check_settings(require_providers)
+        self._check_settings(require_a_provider)
 
     async def generate(
         self,
@@ -207,6 +223,58 @@ class LLMGateway:
             raise InputSizeError("Too much Text found")
         return tokens
 
+    def accepts_files(self, operation: Operation) -> bool:
+        """Whether `attach_file` works for the operation's model (its provider takes files)."""
+        provider = self._providers.get(self._resolve(operation).model.provider)
+        return provider is not None and provider.supports_files
+
+    def max_input_tokens(self, operation: Operation) -> int:
+        """The most input tokens the operation's model accepts in one call."""
+        return self._resolve(operation).model.max_input_tokens
+
+    @asynccontextmanager
+    async def attach_file(
+        self, operation: Operation, path: Path, *, media_type: str
+    ) -> AsyncGenerator[FileInput, None]:
+        """The file at `path`, uploaded to the provider of `operation`'s model for calls inside the
+        block (`Message.user(text, files=(file,))`), and deleted when the block ends, also on failure
+        or cancellation. A failed delete is logged; the provider deletes the file within
+        FILE_EXPIRY_SECONDS anyway. Uploading is free; the calls bill the file as input tokens."""
+        if media_type not in _UPLOAD_NAMES:
+            raise ValueError(f"Files of type {media_type!r} cannot be attached.")
+        model = self._resolve(operation).model
+        provider = self._provider(model)
+        if not provider.supports_files:
+            log.error("llm provider takes no files", extra={"fields": {"provider": provider.name}})
+            raise LLMError()
+        started = time.perf_counter()
+        file_id = await provider.upload_file(
+            path,
+            filename=_UPLOAD_NAMES[media_type],
+            media_type=media_type,
+            expires_in_seconds=FILE_EXPIRY_SECONDS,
+        )
+        fields = {"operation": operation.name, "provider": provider.name, "bytes": path.stat().st_size}
+        log.info("llm file uploaded", extra={"fields": {**fields, "duration_ms": _ms(started)}})
+        try:
+            yield FileInput(file_id, provider.name)
+        finally:
+            # Shielded: a cancelled request still deletes the file.
+            await asyncio.shield(self._delete_file(provider, file_id, fields))
+
+    @staticmethod
+    async def _delete_file(provider: LLMProvider, file_id: str, fields: dict[str, Any]) -> None:
+        try:
+            await provider.delete_file(file_id)
+        except Exception:
+            # The id (not the content) lets an operator delete it by hand before it expires.
+            log.warning(
+                "llm file not deleted; the provider deletes it when it expires",
+                extra={"fields": {**fields, "file_id": file_id, "expires_in_s": FILE_EXPIRY_SECONDS}},
+            )
+            return
+        log.info("llm file deleted", extra={"fields": fields})
+
     async def close(self) -> None:
         for provider in self._providers.values():
             await provider.close()
@@ -234,18 +302,25 @@ class LLMGateway:
         )
 
     def _resolve(self, operation: Operation) -> _Resolved:
-        entry = self._choices.operations.get(operation.name)
+        return self._resolve_name(operation.name)
+
+    def _resolve_name(self, name: str) -> _Resolved:
+        entry = self._choices.operations.get(name)
         if entry is None:
-            log.error("operation not in operations.toml", extra={"fields": {"operation": operation.name}})
+            log.error("operation not in operations.toml", extra={"fields": {"operation": name}})
             raise LLMError()
         defaults = self._choices.defaults
-        model = get_model(entry.model or defaults.model)
-        if self._settings.force_model:
-            model = get_model(self._settings.force_model)
 
         def pick(name: str) -> object:
             value = getattr(entry, name)
             return value if value is not None else getattr(defaults, name)
+
+        model = get_model(entry.model or defaults.model)
+        if self._settings.force_model:
+            model = get_model(self._settings.force_model)
+        fallback = pick("fallback_model")
+        if model.provider not in self._providers and isinstance(fallback, str):
+            model = get_model(fallback)  # this server has no key for the model's provider
 
         web_search = bool(pick("web_search"))
         if web_search and model.web_search_tool is None:
@@ -265,7 +340,7 @@ class LLMGateway:
         provider = self._providers.get(model.provider)
         if provider is None:
             log.error("llm provider not configured", extra={"fields": {"provider": model.provider}})
-            raise LLMError()
+            raise UpstreamUnavailableError("The AI service is not configured on this server.")
         return provider
 
     def _provider_named(self, name: str) -> LLMProvider:
@@ -275,23 +350,36 @@ class LLMGateway:
             raise LLMError()
         return provider
 
-    def _check_settings(self, require_providers: bool) -> None:
+    def _check_settings(self, require_a_provider: bool) -> None:
         """At startup: every operation the code declares has an entry in operations.toml, entry
-        names are valid, every model named exists, and (outside local) its provider has a key."""
+        names are valid, every model named exists, fallbacks are generating models, (outside local)
+        at least one provider has a key, and each operation without a usable model is logged."""
         missing = sorted(DECLARED_OPERATIONS - self._choices.operations.keys())
         if missing:
             raise ValueError(f"operations.toml has no entry for: {missing}")
         for name in self._choices.operations:
             if not _OPERATION_NAME.match(name):
                 raise ValueError(f"operations.toml: invalid operation name {name!r}")
-        keys = [self._settings.force_model, self._choices.defaults.model]
-        keys += [choice.model for choice in self._choices.operations.values()]
-        for key in filter(None, keys):
-            model = get_model(key)
+        defaults = self._choices.defaults
+        named = [defaults.model, defaults.fallback_model, self._settings.force_model]
+        for choice in self._choices.operations.values():
+            named += [choice.model, choice.fallback_model]
+        for key in filter(None, named):
+            get_model(key)  # an unknown model fails here
+        if not self._providers:
+            if require_a_provider:
+                raise ValueError(
+                    "No model provider has an API key: set AI_CORE_LLM__OPENAI_API_KEY and/or "
+                    "AI_CORE_LLM__ANTHROPIC_API_KEY."
+                )
+            log.warning("no llm provider configured")
+        for name in sorted(self._choices.operations):
+            model = self._resolve_name(name).model
             if model.provider not in self._providers:
-                if require_providers:
-                    raise ValueError(f"Model {key!r} needs the {model.provider} API key (AI_CORE_LLM__...).")
-                log.warning("llm provider not configured", extra={"fields": {"model": key}})
+                log.warning(
+                    "operation has no usable model on this server; its calls answer 503",
+                    extra={"fields": {"operation": name, "model": model.key, "provider": model.provider}},
+                )
 
     async def _record(
         self, ctx: RequestContext, operation: Operation, model: ModelSpec, usage: Usage, *, complete: bool
@@ -318,7 +406,11 @@ class LLMGateway:
                     "output_tokens": usage.output_tokens,
                     "web_searches": usage.web_searches,
                     "stop_reason": stop_reason,
-                    "duration_ms": round((time.perf_counter() - started) * 1000, 1),
+                    "duration_ms": _ms(started),
                 }
             },
         )
+
+
+def _ms(started: float) -> float:
+    return round((time.perf_counter() - started) * 1000, 1)

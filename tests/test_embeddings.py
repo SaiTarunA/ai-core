@@ -92,7 +92,7 @@ def test_model_tells_the_index_which_model_and_size_to_expect() -> None:
 def test_startup_requires_an_entry_for_every_declared_operation() -> None:
     EmbeddingOperation("declared_somewhere")
     with pytest.raises(ValueError, match="declared_somewhere"):
-        Embedder({}, RecordingBilling(), EmbeddingChoices(), require_providers=False)
+        Embedder({}, RecordingBilling(), EmbeddingChoices())
 
 
 def test_startup_rejects_an_unknown_model_or_a_generating_one(tmp_path: Path) -> None:
@@ -102,11 +102,19 @@ def test_startup_rejects_an_unknown_model_or_a_generating_one(tmp_path: Path) ->
             Embedder({"openai": FakeEmbeddingProvider()}, RecordingBilling(), choices)
 
 
-def test_outside_local_a_model_needs_its_providers_own_key() -> None:
+async def test_without_its_key_the_embedder_starts_says_so_and_calls_answer_503(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """One model key is enough to start (2026-12-02): a missing embeddings key is logged, naming the
+    setting, and embedding calls answer 503 upstream_unavailable."""
     choices = EmbeddingChoices(operations={DOC.name: EmbeddingChoice(model="text-embedding-3-small")})
-    with pytest.raises(ValueError, match="AI_CORE_EMBEDDINGS__OPENAI_API_KEY"):
-        Embedder({}, RecordingBilling(), choices)
-    Embedder({}, RecordingBilling(), choices, require_providers=False)  # locally: a warning only
+
+    embedder = Embedder({}, RecordingBilling(), choices)
+
+    [warning] = [r for r in caplog.records if "embedding provider not configured" in r.getMessage()]
+    assert warning.fields["key"] == "AI_CORE_EMBEDDINGS__OPENAI_API_KEY"  # type: ignore[attr-defined]
+    with pytest.raises(UpstreamUnavailableError):
+        await embedder.embed(CTX, DOC, ["hello"], purpose="document")
 
 
 def test_the_committed_operations_file_loads_and_names_known_models() -> None:

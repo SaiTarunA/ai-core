@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import ssl
 import time
 from typing import Any
 
+import certifi
 import pytest
 from sqlalchemy.exc import IntegrityError, OperationalError, ProgrammingError
 
@@ -245,6 +247,7 @@ def test_engine_matches_the_existing_projects(monkeypatch) -> None:
     assert url.password == "s3cret:/@pass" and "s3cret" not in repr(url)  # escaped, never shown
     assert url.query == {}  # no charset or other options: server defaults, as before
     assert captured == {
+        "connect_args": {},  # no CA set (local only): no TLS
         "pool_size": 50,  # max(connectionLimit=10, 50)
         "max_overflow": 20,
         "pool_timeout": 30,  # connectTimeout
@@ -253,6 +256,18 @@ def test_engine_matches_the_existing_projects(monkeypatch) -> None:
         "echo": False,
         "hide_parameters": True,
     }
+
+
+def test_with_a_ca_every_connection_uses_tls_and_checks_the_certificate_and_host(monkeypatch) -> None:
+    captured: dict[str, Any] = {}
+    monkeypatch.setattr(mysql_module, "create_async_engine", lambda url, **kw: captured.update(kw))
+
+    create_engine_for_host(_db(ssl_ca=certifi.where()), "db-1.internal")
+
+    context = captured["connect_args"]["ssl"]
+    assert isinstance(context, ssl.SSLContext)
+    assert context.verify_mode is ssl.CERT_REQUIRED and context.check_hostname
+    assert context.minimum_version >= ssl.TLSVersion.TLSv1_2
 
 
 def test_a_larger_connection_limit_is_used() -> None:

@@ -54,6 +54,14 @@ async def test_index_administration() -> None:
 
     await opensearch.put_search_pipeline("docs-hybrid", {"phase_results_processors": []})
     assert client.search_pipeline.put_calls == [("docs-hybrid", {"phase_results_processors": []})]
+    await opensearch.put_index_settings("docs", {"index.merge.policy.expunge_deletes_allowed": 0})
+    assert client.indices.settings == [("docs", {"index.merge.policy.expunge_deletes_allowed": 0})]
+    await opensearch.expunge_deletes("docs")
+    [(index, params)] = client.indices.merges
+    assert index == "docs" and params["only_expunge_deletes"] is True
+    client.indices.deleted = 4
+    assert await opensearch.deleted_documents("docs") == 4  # what a purge has left
+    assert client.indices.refreshed[-1] == "docs"  # counted after a refresh
 
 
 async def test_replicas_come_from_config_not_from_the_feature() -> None:

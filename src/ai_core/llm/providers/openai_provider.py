@@ -17,6 +17,7 @@ import json
 import logging
 from collections.abc import AsyncIterator, Sequence
 from functools import lru_cache
+from pathlib import Path
 from typing import Any
 
 import openai
@@ -43,6 +44,7 @@ log = logging.getLogger("ai_core.llm.openai")
 
 class OpenAIProvider:
     name = "openai"
+    supports_files = False  # not implemented: features send the extracted text instead
 
     def __init__(self, client: openai.AsyncOpenAI) -> None:
         self._client = client
@@ -108,6 +110,16 @@ class OpenAIProvider:
         except openai.OpenAIError as exc:
             raise _mapped(exc) from None
 
+    async def upload_file(
+        self, path: Path, *, filename: str, media_type: str, expires_in_seconds: int
+    ) -> str:
+        log.error("openai file inputs are not implemented")
+        raise LLMError()
+
+    async def delete_file(self, file_id: str) -> None:
+        log.error("openai file inputs are not implemented")
+        raise LLMError()
+
     async def close(self) -> None:
         await self._client.close()
 
@@ -159,6 +171,9 @@ def request_kwargs(request: ProviderRequest) -> dict[str, Any]:
 def _input_items(messages: Sequence[Message], model: str) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     for message in messages:
+        if message.files:  # never answer without the file the caller sent
+            log.error("openai file inputs are not implemented")
+            raise LLMError()
         if message.role == "user":
             items.append({"role": "user", "content": message.text})
         elif message.role == "tool_result":

@@ -19,3 +19,6 @@ wheels/
 
 # uv-managed Python on servers (deploy/deploy.sh)
 .python/
+
+# Local log files (AI_CORE_LOG_DIR=./logs)
+logs/

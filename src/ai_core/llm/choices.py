@@ -5,6 +5,9 @@ The file is the full definition. Code only names an operation (`Operation("chat_
 differs for that operation (an empty entry means exactly the defaults). Every operation the code
 uses must have an entry. The only override from outside the file is `AI_CORE_LLM__FORCE_MODEL`
 (env): an emergency switch for the model of every operation, e.g. during a provider outage.
+
+`fallback_model`: the model used instead when `model`'s provider has no API key on this server, so
+a server runs with one provider's key (generating operations only; never for embeddings).
 """
 
 from __future__ import annotations
@@ -27,6 +30,7 @@ class Defaults(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     model: str  # a key of catalog.MODELS
+    fallback_model: str | None = None  # when `model`'s provider has no API key here
     max_output_tokens: int = Field(gt=0)
     temperature: float | None = Field(default=None, ge=0, le=2)  # non-reasoning OpenAI models only
     effort: Effort | None = None
@@ -40,6 +44,7 @@ class OperationChoice(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     model: str | None = None
+    fallback_model: str | None = None
     max_output_tokens: int | None = Field(default=None, gt=0)
     temperature: float | None = Field(default=None, ge=0, le=2)
     effort: Effort | None = None

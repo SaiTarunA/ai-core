@@ -1,0 +1,59 @@
+# ai-core Drive retention job (docs/google_drive/README.md §5): deletes the Drive data (record, summary, text,
+# embeddings) of files unused for AI_CORE_DRIVE_RETENTION_DAYS, then purges the index. One run, then
+# it exits. Started every 6 hours by ai-core-drive-retention.timer; by hand:
+#     systemctl start ai-core-drive-retention
+# A failed run exits with status 1: the unit shows as failed (alert on it); the next run tries again.
+# Settings: /etc/ai-core/.env and .env.api (it uses only MySQL, OpenSearch and the retention period).
+
+[Unit]
+Description=ai-core Drive retention job
+Documentation=file:///opt/ai-core/docs/DEPLOYMENT.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=ai-core
+Group=ai-core
+WorkingDirectory=/opt/ai-core
+
+Environment=AI_CORE_CONFIG_DIR=/etc/ai-core
+# The same log file as the api (ai-core.log), in the folder created below.
+Environment=AI_CORE_LOG_DIR=/var/log/ai-core
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+
+ExecStart=/opt/ai-core/.venv/bin/python -m ai_core.entrypoints.drive_retention
+# Enough for a long backlog of deletes; the purge itself waits at most about 75 s.
+TimeoutStartSec=1h
+Nice=10
+
+UMask=0027
+LogsDirectory=ai-core
+LogsDirectoryMode=0750
+
+# --- Sandbox (as ai-core-api.service) --------------------------------------------------------
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+SystemCallErrorNumber=EPERM

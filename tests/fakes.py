@@ -7,6 +7,7 @@
   (so tests can assert the site and user were bound from the context, not from the caller).
 - `FakeLLMProvider` + `make_gateway()`: a real `LLMGateway` (real operations, billing, logging)
   in front of a provider that answers with text you choose and records each request.
+  `ConversationProvider` also keeps conversations (Luna chat).
 - `FakeEmbeddingProvider` + `make_embedder()`: a real `Embedder` in front of a provider whose
   vectors are bag-of-words: texts sharing words get similar vectors.
 - `FakeOpenSearchClient` + `fake_opensearch()`: the real `datastores.opensearch.OpenSearch` (site
@@ -20,6 +21,7 @@ import json
 import math
 import re
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 from opensearchpy.exceptions import NotFoundError, RequestError
@@ -32,6 +34,7 @@ from ai_core.embeddings.catalog import EmbeddingModel
 from ai_core.embeddings.choices import EmbeddingChoice, EmbeddingChoices
 from ai_core.embeddings.embedder import Embedder
 from ai_core.embeddings.types import EmbeddingResult, Purpose
+from ai_core.errors import UpstreamUnavailableError
 from ai_core.llm.catalog import ModelSpec
 from ai_core.llm.choices import Defaults, ModelChoices, OperationChoice
 from ai_core.llm.gateway import LLMGateway
@@ -93,13 +96,30 @@ class FakeMySQL:
 
 
 class FakeLLMProvider:
-    """Answers every call with `text`, streamed word by word. Records each request in `requests`."""
+    """Answers every call with `text`, streamed word by word. Records each request in `requests`.
+    With `supports_files`, keeps uploads in `files` (id -> name, type, bytes, expiry) until deleted;
+    `deleted` lists the ids deleted. `fail_generate_with` / `fail_delete` make those calls fail."""
 
-    def __init__(self, name: str = "openai", text: str = "Done.", usage: Usage | None = None) -> None:
+    def __init__(
+        self,
+        name: str = "openai",
+        text: str = "Done.",
+        usage: Usage | None = None,
+        *,
+        supports_files: bool = False,
+    ) -> None:
         self.name = name
         self.text = text
         self.usage = usage or Usage(input_tokens=1000, output_tokens=100)
         self.requests: list[ProviderRequest] = []
+        self.supports_files = supports_files
+        self.files: dict[str, dict[str, Any]] = {}  # uploads not deleted yet
+        self.uploaded: list[dict[str, Any]] = []  # every upload, in order
+        self.uploads = 0
+        self.deleted: list[str] = []
+        self.fail_generate_with: Exception | None = None  # raised by generate while a file is attached
+        self.fail_upload_with: Exception | None = None
+        self.fail_delete = False
 
     def _response(self, request: ProviderRequest) -> LLMResponse:
         message = Message("assistant", self.text)
@@ -107,6 +127,11 @@ class FakeLLMProvider:
 
     async def generate(self, request: ProviderRequest) -> LLMResponse:
         self.requests.append(request)
+        attached = [file.file_id for message in request.messages for file in message.files]
+        if any(file_id not in self.files for file_id in attached):
+            raise AssertionError("a call referenced a file that is not uploaded")
+        if attached and self.fail_generate_with is not None:
+            raise self.fail_generate_with
         return self._response(request)
 
     async def stream(self, request: ProviderRequest, usage_sink: UsageSink) -> AsyncIterator[StreamEvent]:
@@ -119,8 +144,52 @@ class FakeLLMProvider:
     async def count_tokens(self, model: ModelSpec, text: str) -> int:
         return len(text.split())  # one token per word
 
+    async def upload_file(
+        self, path: Path, *, filename: str, media_type: str, expires_in_seconds: int
+    ) -> str:
+        assert self.supports_files
+        if self.fail_upload_with is not None:
+            raise self.fail_upload_with
+        self.uploads += 1
+        file_id = f"file_{self.uploads}"
+        self.files[file_id] = {
+            "filename": filename,
+            "media_type": media_type,
+            "data": path.read_bytes(),
+            "expires_in_seconds": expires_in_seconds,
+        }
+        self.uploaded.append(self.files[file_id])
+        return file_id
+
+    async def delete_file(self, file_id: str) -> None:
+        if self.fail_delete:
+            raise UpstreamUnavailableError()
+        self.files.pop(file_id, None)
+        self.deleted.append(file_id)
+
     async def close(self) -> None:
         pass
+
+
+class ConversationProvider(FakeLLMProvider):
+    """Also keeps conversations, as OpenAI's Conversations API does: `conversations` (id -> owner
+    metadata) and `items` (turns added without a model call, in order)."""
+
+    def __init__(self, text: str = "Done.") -> None:
+        super().__init__(text=text)
+        self.conversations: dict[str, dict[str, str]] = {}
+        self.items: list[Message] = []
+
+    async def create_conversation(self, metadata: dict[str, str]) -> str:
+        conversation_id = f"conv_{len(self.conversations) + 1}"
+        self.conversations[conversation_id] = dict(metadata)
+        return conversation_id
+
+    async def conversation_metadata(self, conversation_id: str) -> dict[str, str] | None:
+        return self.conversations.get(conversation_id)
+
+    async def add_conversation_items(self, conversation_id: str, messages: Sequence[Message]) -> None:
+        self.items.extend(messages)
 
 
 class FakeEmbeddingProvider:
@@ -201,6 +270,9 @@ class _FakeIndices:
         self.refreshed: list[str] = []
         self.existing: dict[str, Any] = {}
         self.created: list[tuple[str, Any]] = []
+        self.settings: list[tuple[str, Any]] = []
+        self.merges: list[tuple[str, dict[str, Any]]] = []
+        self.deleted = 0  # deleted documents the index reports (stats)
 
     async def refresh(self, index: str) -> None:
         self.refreshed.append(index)
@@ -214,6 +286,16 @@ class _FakeIndices:
         if index in self.existing:
             raise RequestError(400, "resource_already_exists_exception", {})
         self.created.append((index, body))
+
+    async def put_settings(self, index: str, body: Any) -> None:
+        self.settings.append((index, body))
+
+    async def forcemerge(self, index: str, **params: Any) -> None:
+        self.merges.append((index, params))
+
+    async def stats(self, index: str, metric: str) -> dict[str, Any]:
+        assert metric == "docs"
+        return {"_all": {"primaries": {"docs": {"count": 10, "deleted": self.deleted}}}}
 
 
 class _FakePipelines:

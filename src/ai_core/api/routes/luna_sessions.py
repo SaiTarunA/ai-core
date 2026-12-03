@@ -14,38 +14,12 @@ from typing import Annotated
 from fastapi import APIRouter, Depends
 
 from ai_core.api.dependencies import RequestContextDep
+from ai_core.api.google_drive import drive_service
 from ai_core.api.schemas.luna_sessions import SendMessageRequest, SendMessageResponse
-from ai_core.config import get_api_settings
 from ai_core.container import resources
-from ai_core.errors import UpstreamUnavailableError
-from ai_core.features.documents.service import DocumentService
-from ai_core.features.documents.store import ChunkStore
-from ai_core.features.drive.credentials import AccessTokenCache, DriveCredentials
-from ai_core.features.drive.google import GoogleDrive
-from ai_core.features.drive.jobs import FileJobs
-from ai_core.features.drive.repository import DriveRepository
-from ai_core.features.drive.service import DriveService
 from ai_core.features.luna_chat.service import LunaChatService
 
 router = APIRouter(prefix="/v1/luna_sessions", tags=["luna"])
-
-# Process-wide: each user's Drive access token until it expires, and the background work on files.
-_tokens = AccessTokenCache()
-_jobs = FileJobs()
-
-
-def drive_service() -> DriveService:
-    """Built from the process's shared resources when a Drive function runs (503 when Drive is not
-    configured on this server)."""
-    shared = resources()
-    google_settings = get_api_settings().google
-    if shared.opensearch is None or google_settings is None:
-        raise UpstreamUnavailableError("Google Drive is not configured on this server.")
-    repository = DriveRepository(shared.mysql)
-    google = GoogleDrive(shared.http, google_settings)
-    credentials = DriveCredentials(repository, google, google_settings, _tokens)
-    documents = DocumentService(ChunkStore(shared.opensearch), shared.embedder)
-    return DriveService(repository, credentials, google, documents, shared.llm, _jobs)
 
 
 def luna_chat_service(ctx: RequestContextDep) -> LunaChatService:

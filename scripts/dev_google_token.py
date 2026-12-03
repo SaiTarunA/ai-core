@@ -30,7 +30,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 import httpx
 
 from ai_core.config import get_api_settings
-from ai_core.features.drive.google import file_id_from_link
+from ai_core.features.google_drive.google_api.client import file_id_from_link
 
 ENV_FILE = Path(".env.api")
 TOKEN_SETTING = "AI_CORE_GOOGLE__DEV_REFRESH_TOKEN"

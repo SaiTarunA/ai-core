@@ -10,7 +10,7 @@ import pytest
 
 from ai_core.config import LLMSettings
 from ai_core.context import RequestContext
-from ai_core.errors import InputSizeError, LLMError
+from ai_core.errors import InputSizeError, LLMError, UpstreamUnavailableError
 from ai_core.llm.catalog import ModelSpec
 from ai_core.llm.choices import Defaults, ModelChoices, OperationChoice, load_model_choices
 from ai_core.llm.gateway import DECLARED_OPERATIONS, LLMGateway, Operation
@@ -31,6 +31,7 @@ def _choices(defaults: Defaults = DEFAULTS, **operations: OperationChoice) -> Mo
 class FakeProvider:
     def __init__(self, name: str) -> None:
         self.name = name
+        self.supports_files = name == "anthropic"
         self.requests: list[ProviderRequest] = []
         self.closed = False
         self.counted = ""
@@ -182,36 +183,85 @@ def test_operation_used_after_startup_without_an_entry() -> None:
 )
 def test_startup_rejects_bad_choices(choices: ModelChoices) -> None:
     with pytest.raises(ValueError):
-        LLMGateway({}, RecordingRecorder(), LLMSettings(), choices, require_providers=False)
+        LLMGateway({}, RecordingRecorder(), LLMSettings(), choices, require_a_provider=False)
 
 
 def test_startup_rejects_unknown_force_model() -> None:
     with pytest.raises(ValueError):
         LLMGateway(
-            {}, RecordingRecorder(), LLMSettings(force_model="gpt-9"), _choices(), require_providers=False
+            {}, RecordingRecorder(), LLMSettings(force_model="gpt-9"), _choices(), require_a_provider=False
         )
 
 
-def test_missing_provider_fails_outside_local_and_is_only_logged_locally(caplog) -> None:
-    claude = _choices(Defaults(model="claude-opus-5-5", max_output_tokens=500))
+CLAUDE_FIRST = Defaults(model="claude-haiku-5-5", fallback_model="gpt-6-luna", max_output_tokens=500)
+
+
+def test_one_provider_is_enough_to_start_outside_local(caplog: pytest.LogCaptureFixture) -> None:
+    claude = _choices(Defaults(model="claude-opus-5-5", max_output_tokens=500))  # no fallback
     openai_only = {"openai": FakeProvider("openai")}
+
+    LLMGateway(openai_only, RecordingRecorder(), LLMSettings(), claude, require_a_provider=True)
+
+    assert "operation has no usable model on this server" in caplog.text  # said at startup
+
+
+def test_no_provider_at_all_fails_outside_local_and_is_only_logged_locally(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     with pytest.raises(ValueError):
-        LLMGateway(openai_only, RecordingRecorder(), LLMSettings(), claude, require_providers=True)
-    LLMGateway(openai_only, RecordingRecorder(), LLMSettings(), claude, require_providers=False)
-    assert "llm provider not configured" in caplog.text
+        LLMGateway({}, RecordingRecorder(), LLMSettings(), _choices(), require_a_provider=True)
+    LLMGateway({}, RecordingRecorder(), LLMSettings(), _choices(), require_a_provider=False)
+    assert "no llm provider configured" in caplog.text
 
 
-async def test_calling_a_model_without_a_configured_provider() -> None:
+async def test_an_operation_without_a_usable_model_answers_503() -> None:
     claude = _choices(Defaults(model="claude-opus-5-5", max_output_tokens=500))
-    gateway = LLMGateway(
-        {"openai": FakeProvider("openai")},
-        RecordingRecorder(),
-        LLMSettings(),
-        claude,
-        require_providers=False,
-    )
-    with pytest.raises(LLMError):
+    gateway = LLMGateway({"openai": FakeProvider("openai")}, RecordingRecorder(), LLMSettings(), claude)
+
+    with pytest.raises(UpstreamUnavailableError):
         await gateway.generate(CTX, SUMMARY, [Message.user("hi")])
+
+
+async def test_the_fallback_model_is_used_when_the_models_provider_has_no_key() -> None:
+    openai = FakeProvider("openai")
+    gateway = LLMGateway({"openai": openai}, RecordingRecorder(), LLMSettings(), _choices(CLAUDE_FIRST))
+
+    await gateway.generate(CTX, SUMMARY, [Message.user("hi")])
+
+    assert openai.requests[0].model.key == "gpt-6-luna"
+    assert gateway.accepts_files(SUMMARY) is False  # so features send text, not files
+    assert gateway.max_input_tokens(SUMMARY) == openai.requests[0].model.max_input_tokens
+
+
+async def test_the_model_itself_is_used_when_its_provider_has_a_key() -> None:
+    openai, anthropic = FakeProvider("openai"), FakeProvider("anthropic")
+    providers = {"openai": openai, "anthropic": anthropic}
+    gateway = LLMGateway(providers, RecordingRecorder(), LLMSettings(), _choices(CLAUDE_FIRST))
+
+    await gateway.generate(CTX, SUMMARY, [Message.user("hi")])
+
+    assert anthropic.requests[0].model.key == "claude-haiku-5-5" and openai.requests == []
+
+
+@pytest.mark.parametrize(
+    "choices",
+    [
+        pytest.param(_choices(chat_summary=OperationChoice(fallback_model="gpt-9")), id="unknown-fallback"),
+        pytest.param(
+            _choices(chat_summary=OperationChoice(fallback_model="text-embedding-3-small")),
+            id="fallback-embeds",
+        ),
+        pytest.param(
+            _choices(
+                chat_summary=OperationChoice(model="text-embedding-3-small", fallback_model="gpt-6-luna")
+            ),
+            id="embedding-with-fallback",  # other vectors than the index holds
+        ),
+    ],
+)
+def test_startup_rejects_bad_fallbacks(choices: ModelChoices) -> None:
+    with pytest.raises((ValueError, KeyError)):
+        LLMGateway({}, RecordingRecorder(), LLMSettings(), choices, require_a_provider=False)
 
 
 @pytest.mark.parametrize("name", ["Chat-Summary", "x" * 31, "1summary"])

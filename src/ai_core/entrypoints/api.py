@@ -14,8 +14,9 @@ from typing import Any
 from ai_core.api.app import create_api_app
 from ai_core.config import get_api_settings
 from ai_core.container import close_resources, open_resources
-from ai_core.features.documents.service import DocumentService
-from ai_core.features.documents.store import ChunkStore
+from ai_core.features.google_drive.documents.chunk_store import ChunkStore
+from ai_core.features.google_drive.documents.service import DocumentService
+from ai_core.features.google_drive.service import check_download_space
 from ai_core.observability.logging import configure_logging, shutdown_logging
 
 settings = get_api_settings()
@@ -32,6 +33,8 @@ async def lifespan(app: Any) -> AsyncGenerator[None, None]:
             # The documents index exists and was built for the configured embedding model; the
             # process does not start otherwise (OpenSearch down, or an index built differently).
             await DocumentService(ChunkStore(shared.opensearch), shared.embedder).ensure_ready()
+        if settings.google is not None:
+            check_download_space(settings.workers)  # warns only
         yield
     finally:
         await close_resources()

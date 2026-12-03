@@ -23,7 +23,7 @@ from ai_core.embeddings.catalog import EmbeddingModel, get_embedding_model
 from ai_core.embeddings.choices import EmbeddingChoices
 from ai_core.embeddings.providers.base import EmbeddingProvider
 from ai_core.embeddings.types import Purpose
-from ai_core.errors import LLMError
+from ai_core.errors import LLMError, UpstreamUnavailableError
 
 log = logging.getLogger("ai_core.embeddings")
 
@@ -58,15 +58,14 @@ class Embedder:
         providers: Mapping[str, EmbeddingProvider],
         recorder: EmbeddingUsageRecorder,
         choices: EmbeddingChoices,
-        *,
-        require_providers: bool = True,
     ) -> None:
-        """`require_providers`: fail at startup when a configured model's provider has no API key
-        (outside local; locally it is only logged, so the app runs without keys)."""
+        """A model whose provider has no API key here is logged at startup, and embedding calls for it
+        answer 503 upstream_unavailable: the process starts with any one model key (decided
+        2026-12-02), and features that need no embeddings keep working."""
         self._providers = dict(providers)
         self._recorder = recorder
         self._choices = choices
-        self._check_settings(require_providers)
+        self._check_settings()
 
     async def embed(
         self, ctx: RequestContext, operation: EmbeddingOperation, texts: Sequence[str], *, purpose: Purpose
@@ -120,12 +119,12 @@ class Embedder:
         provider = self._providers.get(model.provider)
         if provider is None:
             log.error("embedding provider not configured", extra={"fields": {"provider": model.provider}})
-            raise LLMError()
+            raise UpstreamUnavailableError("The AI service is not configured on this server.")
         return provider
 
-    def _check_settings(self, require_providers: bool) -> None:
+    def _check_settings(self) -> None:
         """At startup: every operation the code declares has an entry in operations.toml, entry
-        names are valid, every model named exists, and (outside local) its provider has a key."""
+        names are valid, every model named exists, and a model whose provider has no key is logged."""
         missing = sorted(DECLARED_EMBEDDING_OPERATIONS - self._choices.operations.keys())
         if missing:
             raise ValueError(f"embeddings/operations.toml has no entry for: {missing}")
@@ -134,12 +133,16 @@ class Embedder:
                 raise ValueError(f"embeddings/operations.toml: invalid operation name {name!r}")
             model = get_embedding_model(entry.model)
             if model.provider not in self._providers:
-                if require_providers:
-                    raise ValueError(
-                        f"Embedding model {model.key!r} needs the {model.provider} API key "
-                        f"(AI_CORE_EMBEDDINGS__{model.provider.upper()}_API_KEY)."
-                    )
-                log.warning("embedding provider not configured", extra={"fields": {"model": model.key}})
+                log.warning(
+                    "embedding provider not configured; embedding calls answer 503",
+                    extra={
+                        "fields": {
+                            "operation": name,
+                            "model": model.key,
+                            "key": f"AI_CORE_EMBEDDINGS__{model.provider.upper()}_API_KEY",
+                        }
+                    },
+                )
 
     async def _record(
         self, ctx: RequestContext, operation: EmbeddingOperation, model: EmbeddingModel, input_tokens: int

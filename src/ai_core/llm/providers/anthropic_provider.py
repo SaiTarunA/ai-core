@@ -7,12 +7,18 @@ effort goes in `output_config`; effort "none" becomes the model's way of thinkin
 the catalog). The system prompt is marked for prompt caching. Assistant turns are replayed
 with their original content blocks (thinking included) to the same model, as the API requires.
 A long web-search turn may pause (`pause_turn`); it is continued automatically.
+
+Files (the Files API): a user message's files become `document` blocks before its text, read by the
+model as they are (a PDF: each page's text and an image of the page). Uploaded files are visible to
+every API key of the workspace: their ids never leave ai-core, and the gateway deletes each one
+right after its call (docs/google_drive/README.md §5).
 """
 
 from __future__ import annotations
 
 import logging
 from collections.abc import AsyncIterator, Sequence
+from pathlib import Path
 from typing import Any
 
 import anthropic
@@ -47,6 +53,7 @@ _STOP_REASONS: dict[str | None, StopReason] = {
 
 class AnthropicProvider:
     name = "anthropic"
+    supports_files = True
 
     def __init__(self, client: anthropic.AsyncAnthropic) -> None:
         self._client = client
@@ -120,6 +127,26 @@ class AnthropicProvider:
         log.error("anthropic keeps no conversations")
         raise LLMError()
 
+    async def upload_file(
+        self, path: Path, *, filename: str, media_type: str, expires_in_seconds: int
+    ) -> str:
+        try:
+            with path.open("rb") as handle:  # sent in chunks as it is read
+                uploaded = await self._client.files.upload(
+                    file=(filename, handle, media_type), expires_in_seconds=expires_in_seconds
+                )
+        except anthropic.AnthropicError as exc:
+            raise _mapped(exc) from None
+        return str(uploaded.id)
+
+    async def delete_file(self, file_id: str) -> None:
+        try:
+            await self._client.files.delete(file_id)
+        except anthropic.NotFoundError:
+            return  # already deleted, or expired
+        except anthropic.AnthropicError as exc:
+            raise _mapped(exc) from None
+
     async def close(self) -> None:
         await self._client.close()
 
@@ -172,7 +199,10 @@ def _messages(messages: Sequence[Message], model: str) -> list[dict[str, Any]]:
     """Our messages in Anthropic's shape. Consecutive tool results go into ONE user message."""
     result: list[dict[str, Any]] = []
     for message in messages:
-        if message.role == "user":
+        if message.role == "user" and message.files:
+            text = {"type": "text", "text": message.text}
+            result.append({"role": "user", "content": [*_documents(message), text]})
+        elif message.role == "user":
             result.append({"role": "user", "content": message.text})
         elif message.role == "tool_result":
             block = {
@@ -200,6 +230,17 @@ def _messages(messages: Sequence[Message], model: str) -> list[dict[str, Any]]:
                 )
             result.append({"role": "assistant", "content": content})
     return result
+
+
+def _documents(message: Message) -> list[dict[str, Any]]:
+    """A user message's files as document blocks (PDF or plain text, uploaded to Anthropic)."""
+    blocks: list[dict[str, Any]] = []
+    for file in message.files:
+        if file.provider != "anthropic":
+            log.error("file uploaded to another provider", extra={"fields": {"provider": file.provider}})
+            raise LLMError()
+        blocks.append({"type": "document", "source": {"type": "file", "file_id": file.file_id}})
+    return blocks
 
 
 def parse_message(message: Any, request: ProviderRequest) -> LLMResponse:

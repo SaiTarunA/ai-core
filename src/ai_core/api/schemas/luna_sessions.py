@@ -6,9 +6,9 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
 
-from ai_core.features.documents.models import Passage
-from ai_core.features.drive.constants import FILE_ID_PATTERN
-from ai_core.features.drive.google import file_id_from_link
+from ai_core.features.google_drive.constants import FILE_ID_PATTERN
+from ai_core.features.google_drive.documents.models import Passage
+from ai_core.features.google_drive.google_api.client import file_id_from_link
 from ai_core.features.luna_chat.models import AttachedFile, ChatReply, LunaRequest
 from ai_core.features.luna_chat.service import FILE_FUNCTIONS
 
@@ -97,8 +97,8 @@ class SendMessageResponse(BaseModel):
         "chat_formatter", "general_reply", "out_of_scope", "drive_file_summary", "drive_file_search"
     ] = Field(
         description="chat_formatter: a message drafted for the user to send. general_reply: an answer. "
-        "out_of_scope: why the request cannot be done here. drive_file_summary / drive_file_search: "
-        "the attached file's summary / matching passages."
+        "out_of_scope: why the request cannot be done here. drive_file_summary: the attached file's "
+        "summary. drive_file_search: an answer about the attached file, from its best-matching parts."
     )
     message: str = Field(description="Markdown.")
     conversation_id: str | None = Field(
@@ -107,7 +107,8 @@ class SendMessageResponse(BaseModel):
     citations: list[CitationOut] = Field(default_factory=list, description="Web sources the answer used.")
     file_id: str | None = Field(default=None, description="drive_file_*: the file answered about.")
     chunks: list[ChunkOut] = Field(
-        default_factory=list, description="drive_file_search: the file's matching parts, best first."
+        default_factory=list,
+        description="drive_file_search: the parts of the file the answer was written from, best first.",
     )
 
     @classmethod

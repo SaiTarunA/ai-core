@@ -10,13 +10,14 @@
 #
 # Steps: check the release; install exactly the locked dependencies (uv.lock); check this
 # server's configuration (/etc/ai-core) with the new code; install the systemd units and the
-# logrotate config from the release; start the service; wait for /health.
+# logrotate config from the release; start the service and the timers; wait for /health.
 set -euo pipefail
 
 APP_DIR=/opt/ai-core
 CONFIG_DIR=/etc/ai-core
 APP_USER=ai-core
 SERVICE=ai-core-api
+TIMERS="ai-core-logrotate.timer ai-core-drive-retention.timer"
 
 # uv keeps the Python it installs inside the app folder: root's home is hidden from the service
 # (ProtectHome), so a Python under /root would not start.
@@ -29,7 +30,9 @@ fail() { echo "deploy: $*" >&2; exit 1; }
 [[ $EUID -eq 0 ]] || fail "run as root"
 command -v uv >/dev/null || fail "uv not found (docs/DEPLOYMENT.md, First install)"
 id "$APP_USER" >/dev/null 2>&1 || fail "user $APP_USER missing (docs/DEPLOYMENT.md, First install)"
-[[ -r "$CONFIG_DIR/.env" && -r "$CONFIG_DIR/.env.api" ]] || fail "$CONFIG_DIR/.env and .env.api missing"
+for file in .env .env.api; do
+    [[ -r "$CONFIG_DIR/$file" ]] || fail "$CONFIG_DIR/$file missing (docs/DEPLOYMENT.md, First install)"
+done
 cd "$APP_DIR"
 
 echo "--- checking the release in $APP_DIR"
@@ -59,13 +62,18 @@ uv sync --frozen --no-dev --compile-bytecode
 BIND="$(AI_CORE_CONFIG_DIR="$CONFIG_DIR" "$APP_DIR/.venv/bin/python" -c \
     "from ai_core.config import get_api_settings; print(get_api_settings().bind)")" \
     || fail "the configuration in $CONFIG_DIR is not valid for this release (see above); service left stopped"
+AI_CORE_CONFIG_DIR="$CONFIG_DIR" "$APP_DIR/.venv/bin/python" -c \
+    "from ai_core.config import get_job_settings; get_job_settings()" \
+    || fail "the configuration in $CONFIG_DIR is not valid for the retention job (see above); service left stopped"
 
 echo "--- installing systemd units and log rotation"
 install -o root -g root -m 0644 deploy/logrotate.conf "$CONFIG_DIR/logrotate.conf"
 install -o root -g root -m 0644 deploy/systemd/*.service deploy/systemd/*.timer /etc/systemd/system/
 systemctl daemon-reload
-systemctl enable --quiet "$SERVICE" ai-core-logrotate.timer
-systemctl start ai-core-logrotate.timer
+# shellcheck disable=SC2086  # TIMERS is a list
+systemctl enable --quiet "$SERVICE" $TIMERS
+# shellcheck disable=SC2086
+systemctl start $TIMERS
 
 echo "--- starting $SERVICE"
 systemctl start "$SERVICE"

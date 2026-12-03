@@ -90,6 +90,19 @@ class TenantIndex:
     async def _put_search_pipeline(self, name: str, body: Mapping[str, Any]) -> None:
         await self._opensearch.put_search_pipeline(name, body)
 
+    async def _put_index_settings(self, settings: Mapping[str, Any]) -> None:
+        """Change dynamic settings of the index (startup only)."""
+        await self._opensearch.put_index_settings(self._index, settings)
+
+    async def _deleted_count(self) -> int:
+        """Deleted documents still in this index's segments (every site: an index-wide figure)."""
+        return await self._opensearch.deleted_documents(self._index)
+
+    async def _expunge_deletes(self) -> None:
+        """Purge every deleted document of the index from its segments (all sites at once: it
+        reads and returns no data). Heavy: after deletions, in the background, never per request."""
+        await self._opensearch.expunge_deletes(self._index)
+
     async def _refresh(self) -> None:
         """Make everything written so far searchable (~0.1 s; otherwise within a second)."""
         await self._opensearch.refresh(self._index)

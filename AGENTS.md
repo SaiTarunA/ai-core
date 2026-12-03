@@ -27,6 +27,7 @@ uv run pytest                             # tests
 uv run ruff check . && uv run ruff format --check .
 uv run tach check                         # module boundaries
 uv run uvicorn ai_core.entrypoints.api:app --port 8000 --reload
+uv run python -m ai_core.entrypoints.drive_retention  # one Drive retention run (servers: a timer)
 uv run python scripts/dev_user_token.py keygen   # once: local key pair standing in for Node
 uv run python scripts/dev_user_token.py mint     # a 60 s user token for local calls
 ```
@@ -41,6 +42,8 @@ Security:
   other services, or LLM output. On the api process that token is a user JWT signed by a
   trusted caller (v1: Node), verified in `auth/user_tokens.py` (ARCHITECTURE §5); ai-core never
   holds a key that can sign one.
+  Only exception: a scheduled job with no caller uses `context.system_context` (one site, no
+  user, the site from ai-core's own rows; ARCHITECTURE §5). Never use it for a request.
 - Identity names: `site_id` (tenant, Streams `siteid`), `archive_id` (user, `im_archiveid`,
   globally unique: key user data on it), `agent_id` (username, unique only within a site:
   never use it alone to find a user).
@@ -56,8 +59,10 @@ Security:
   (it sends model-written search queries out; never enable it by default).
 - Internal-only tools must never be more privileged than the user.
 - No secrets in code or logs. No API docs/debug endpoints outside local.
-- Settings: one class per process in `config.py` (v1: `ApiSettings`). A process reads only its
-  own class. Secrets go in that process's own env file (`.env.api`), never in the common `.env`.
+- Settings: one class per process in `config.py` (v1: `ApiSettings`, and `JobSettings` for the
+  scheduled jobs). A process reads only its own class. Secrets go in that process's own env file
+  (`.env.api`; the jobs run on the api servers and read it too, keeping only their fields), never
+  in the common `.env`.
 
 Architecture (enforced by Tach and ruff):
 - `features/` and the platform tier never import FastAPI, FastMCP or Starlette.
@@ -75,7 +80,11 @@ Code:
   needs Python 3.13), never `Iterator` / `AsyncIterator`.
 - Raise `AICoreError` subclasses from `errors.py` (code, retryable, hint). Do not build HTTP
   responses or MCP errors in features.
-- Use `logging.getLogger(...)` with `extra={"fields": {...}}`; never `print`.
+- Use `logging.getLogger(...)` with `extra={"fields": {...}}`; never `print`. Never log user
+  content (file contents or names, messages, queries, replies, model output): ids, counts, sizes
+  and timings only. `AICoreError` messages are logged and returned to users: never put user content
+  in them. Library loggers that log bodies are held at WARNING (`observability/logging.py`); add a
+  new library there if it logs requests.
 - Type-annotate everything; `from __future__ import annotations` at the top of modules.
 
 ## How to…
@@ -101,9 +110,11 @@ only when needed `queries.py` + `repository.py`, `models.py`, `prompts.py`, `con
 
 **Call a model**: declare `NAME = Operation("name")` in the feature (lowercase, at most 30
 chars; it is the billing `ai_operation_type`) and add `[operations.name]` to
-`llm/operations.toml`, listing only what differs from `[defaults]` (model, max_output_tokens,
-temperature, effort, web_search). Code passes nothing else; startup fails if an operation
-has no entry. Then call `gateway.generate(ctx, operation, messages, system=..., tools=...)` or
+`llm/operations.toml`, listing only what differs from `[defaults]` (model, fallback_model,
+max_output_tokens, temperature, effort, web_search). Code passes nothing else; startup fails if an
+operation has no entry. `fallback_model`: used on a server without the model's provider key (one key
+is enough to start; an operation with no usable model answers 503). Then call
+`gateway.generate(ctx, operation, messages, system=..., tools=...)` or
 `gateway.stream(...)` on the `LLMGateway` passed in. Never import `openai`/`anthropic` or
 `llm/providers/`; never call a model any other way (the gateway bills every call). Tools are
 `ToolSpec(name, description, PydanticModel)`; validate every call with `spec.parse(call)`. Check
@@ -113,7 +124,11 @@ documents), call `gateway.check_input_size(operation, content)`: 422 "Insufficie
 under 30 tokens, "Too much Text found" above the model's limit (OpenAI counts locally with
 tiktoken, which downloads its tokenizer files once: pre-fill `TIKTOKEN_CACHE_DIR` on servers
 without internet; Claude uses Anthropic's token-counting endpoint). Claude models think and count that against
-`max_output_tokens`, and accept no `temperature`.
+`max_output_tokens`, and accept no `temperature`. A file the model should read whole (PDF or plain
+text; only providers with `supports_files`, today Anthropic): check `gateway.accepts_files(operation)`,
+then `async with gateway.attach_file(operation, path, media_type=...) as file:` and send
+`Message.user(text, files=(file,))`; the upload is deleted when the block ends. Otherwise send the
+file's extracted text (`features/google_drive/documents/text_extraction.py`).
 
 **Embed text** (embeddings/, separate from llm/): declare `NAME = EmbeddingOperation("name")` in
 the feature and add `[operations.name]` with its `model` to `embeddings/operations.toml` (no
@@ -148,18 +163,33 @@ cut-off streams; failures logged, never failing the request); the user token car
 auth) and `GET /v1/auth/me` (the caller's identity from its token, for integration checks). No
 MCP tools yet: tests use a test-only tool (`caller_tool` fixture in `tests/conftest.py`).
 
-Google Drive (2026-11-27, docs/DRIVE.md): file summary and search (`features/drive/`), reached
-only through the Luna session endpoint since 2026-11-28 (below; `/v1/drive-files/*` removed), on `features/documents/` (light readers in a child process,
-chunking, embedding, hybrid search); embeddings in `embeddings/` (`Embedder`, own key and catalog); OpenSearch
+Google Drive (2026-11-27, docs/google_drive/README.md): file summary and search (`features/google_drive/`), reached
+only through the Luna session endpoint since 2026-11-28 (below; `/v1/drive-files/*` removed), on
+`features/google_drive/documents/` (text extraction in a child process, `text_extraction.py`: text only, no
+images; chunking, embedding, hybrid search); embeddings in `embeddings/` (`Embedder`, own key and
+catalog); OpenSearch
 (`datastores/opensearch.py`: the connection; `datastores/tenant_index.py`: `TenantIndex`, the base of
 every index store: site in every document, id, query and mapping, features pass filters only).
-MySQL tables proposed in docs/drive/schema.sql. Integration tests (`tests/integration/`) run
-against a local MySQL (with docs/drive/schema.sql) and OpenSearch when `AI_CORE_TEST_MYSQL_HOST` and
+MySQL tables proposed in docs/google_drive/schema.sql. Integration tests (`tests/integration/`) run
+against a local MySQL (with docs/google_drive/schema.sql) and OpenSearch when `AI_CORE_TEST_MYSQL_HOST` and
 `AI_CORE_TEST_OPENSEARCH_URL` are set; they are skipped otherwise. The local test page and its
 stack live outside this repository (`vectorstore_poc/testui`).
 
+Google user data (2026-12-02, docs/google_drive/README.md §5, for Google's CASA review): Drive data deleted 30
+days after a file's last use (`features/google_drive/retention.py`, run every 6 hours by a systemd timer:
+`entrypoints/drive_retention.py`, `JobSettings` from `.env.api`) and, for the whole site, when the
+user whose account downloaded it
+(`read_by`) disconnects (`DELETE /v1/drive_data`); TLS to MySQL and
+OpenSearch required outside local; file contents, names, messages and replies never logged
+(`tests/test_content_not_logged.py`); a full `/tmp` answers 503 `server_busy`.
+
+Drive summaries on Claude (2026-12-02, ARCHITECTURE §14, docs/google_drive/README.md §3): `drive_summary` uses
+Claude Haiku 5.5; PDFs and text files that fit one call go whole through Anthropic's Files API
+(`LLMGateway.attach_file`, deleted right after the call, 1-hour expiry as a backstop); other formats,
+larger files and OpenAI get the extracted text. Luna chat and embeddings stay on OpenAI.
+
 Luna chat (2026-11-28): `POST /v1/luna_sessions/send_message` (`features/luna_chat/`, contract
-docs/drive/FRONTEND_API.md), the only Luna endpoint: a function named by `reqtype` runs directly,
+docs/google_drive/FRONTEND_API.md), the only Luna endpoint: a function named by `reqtype` runs directly,
 otherwise intent detection picks one: a drafted message (`upgrade_user_chat`), an answer with web
 search (`general_query`), an out-of-scope reply, or, when the session sends a Drive file
 (`sid` + `params`), `drive_file_summary` / `drive_file_search`. New functions: one handler and one

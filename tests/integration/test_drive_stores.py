@@ -1,32 +1,41 @@
 """The Drive feature's stores against real servers: the SQL of the repository (MySQL, with
-docs/drive/schema.sql and the Streams tables it reads) and the chunk index (OpenSearch). Skipped
+docs/google_drive/schema.sql and the Streams tables it reads) and the chunk index (OpenSearch). Skipped
 unless the servers are given:
 
     AI_CORE_TEST_MYSQL_HOST=127.0.0.1 AI_CORE_TEST_OPENSEARCH_URL=http://127.0.0.1:9201 \\
         uv run pytest tests/integration
+
+AI_CORE_TEST_MYSQL_SSL_CA (the CA of a MySQL that requires TLS) also runs the TLS checks.
 """
 
 from __future__ import annotations
 
+import asyncio
 import os
 import uuid
 from collections.abc import AsyncGenerator
 from datetime import UTC, datetime
 
+import certifi
 import pytest
 from opensearchpy import AsyncOpenSearch
 
 from ai_core.config import MySQLDatabase, OpenSearchSettings
-from ai_core.context import RequestContext
+from ai_core.context import RequestContext, system_context
 from ai_core.datastores.mysql import MySQL
 from ai_core.datastores.opensearch import OpenSearch
-from ai_core.features.documents.models import Chunk
-from ai_core.features.documents.store import ChunkStore, IndexMismatchError
-from ai_core.features.drive.models import DriveFile
-from ai_core.features.drive.repository import DriveRepository
+from ai_core.errors import AICoreError
+from ai_core.features.google_drive.documents.chunk_store import ChunkStore, IndexMismatchError
+from ai_core.features.google_drive.documents.constants import PURGE_DELAY_SECONDS
+from ai_core.features.google_drive.documents.models import Chunk
+from ai_core.features.google_drive.documents.service import DocumentService
+from ai_core.features.google_drive.models import DriveFile
+from ai_core.features.google_drive.mysql_store import DriveMySQLStore
+from ai_core.features.google_drive.retention import remove_expired_files
 from tests.fakes import make_ctx
 
 MYSQL_HOST = os.environ.get("AI_CORE_TEST_MYSQL_HOST")
+MYSQL_SSL_CA = os.environ.get("AI_CORE_TEST_MYSQL_SSL_CA")
 OPENSEARCH_URL = os.environ.get("AI_CORE_TEST_OPENSEARCH_URL")
 DIMENSIONS = 16  # small vectors; on_disk 32x compression needs a multiple of 8
 
@@ -52,51 +61,58 @@ def _file(revision_md5: str = "a" * 32, name: str = "Handbook.pdf") -> DriveFile
 mysql_only = pytest.mark.skipif(not MYSQL_HOST, reason="set AI_CORE_TEST_MYSQL_HOST")
 
 
-@pytest.fixture
-async def mysql() -> AsyncGenerator[MySQL, None]:
+def _mysql_config(ssl_ca: str | None = MYSQL_SSL_CA) -> MySQLDatabase:
     assert MYSQL_HOST
-    config = MySQLDatabase(
+    return MySQLDatabase(
         primary_hosts=[MYSQL_HOST],
         replica_hosts=[MYSQL_HOST],
         user=os.environ.get("AI_CORE_TEST_MYSQL_USER", "ai_core_api"),
         password=os.environ.get("AI_CORE_TEST_MYSQL_PASSWORD", "testui"),
         database="streams",
+        ssl_ca=ssl_ca,
     )
-    database = MySQL({"streams": config})
+
+
+@pytest.fixture
+async def mysql() -> AsyncGenerator[MySQL, None]:
+    database = MySQL({"streams": _mysql_config()})
     yield database
     await database.close()
 
 
 @mysql_only
 async def test_a_file_record_round_trips_and_an_upsert_keeps_the_summary(mysql: MySQL) -> None:
-    ctx, repository = _ctx(), DriveRepository(mysql)
+    ctx, repository = _ctx(), DriveMySQLStore(mysql)
     file = _file()
 
-    await repository.save_index(ctx, file, text_hash="h" * 64, num_chunks=12, num_pages=3, partial=True)
+    await repository.save_index(ctx, file, text_hash="h" * 64, num_pages=3, partial=True)
     await repository.save_summary(ctx, file.file_id, text_hash="h" * 64, summary="- S")
     edited = _file(revision_md5="b" * 32, name="Handbook (final).pdf")
-    await repository.save_index(ctx, edited, text_hash="e" * 64, num_chunks=13, num_pages=3, partial=False)
+    await repository.save_index(ctx, edited, text_hash="e" * 64, num_pages=3, partial=False)
 
     record = await repository.file_record(ctx, file.file_id)
     assert record is not None and (record.revision, record.text_hash) == (edited.revision, "e" * 64)
     assert record.summary == "- S" and record.summary_text_hash == "h" * 64  # kept, now out of date
+    assert record.num_pages == 3 and record.partial is False
     [row] = await mysql.fetch_all(
         "streams",
-        "SELECT name, num_chunks, partial FROM ai_drive_files WHERE siteid = :s AND file_id = :f",
+        "SELECT md5_checksum, drive_version, partial, read_by FROM ai_drive_files "
+        "WHERE siteid = :s AND file_id = :f",
         {"s": ctx.site_id, "f": file.file_id},
     )
-    assert (row["name"], row["num_chunks"], row["partial"]) == ("Handbook (final).pdf", 13, 0)
+    assert (row["md5_checksum"], row["drive_version"], row["partial"]) == ("b" * 32, edited.version, 0)
+    assert row["read_by"] == ctx.archive_id
     assert await repository.file_record(_ctx(), file.file_id) is None  # another site sees nothing
 
 
 @mysql_only
 async def test_file_ids_are_case_sensitive(mysql: MySQL) -> None:
-    ctx, repository = _ctx(), DriveRepository(mysql)
+    ctx, repository = _ctx(), DriveMySQLStore(mysql)
     upper, lower = _file(), _file()
     lower = DriveFile(**{**{f: getattr(upper, f) for f in upper.__slots__}, "file_id": upper.file_id.lower()})
 
-    await repository.save_index(ctx, upper, text_hash="u" * 64, num_chunks=1, num_pages=None, partial=False)
-    await repository.save_index(ctx, lower, text_hash="l" * 64, num_chunks=2, num_pages=None, partial=False)
+    await repository.save_index(ctx, upper, text_hash="u" * 64, num_pages=None, partial=False)
+    await repository.save_index(ctx, lower, text_hash="l" * 64, num_pages=None, partial=False)
 
     assert (await repository.file_record(ctx, upper.file_id)).text_hash == "u" * 64  # type: ignore[union-attr]
     assert (await repository.file_record(ctx, lower.file_id)).text_hash == "l" * 64  # type: ignore[union-attr]
@@ -104,7 +120,7 @@ async def test_file_ids_are_case_sensitive(mysql: MySQL) -> None:
 
 @mysql_only
 async def test_membership_and_the_drive_connection_are_read_for_the_caller(mysql: MySQL) -> None:
-    ctx, repository = _ctx("arch-77"), DriveRepository(mysql)
+    ctx, repository = _ctx("arch-77"), DriveMySQLStore(mysql)
     await mysql.execute(
         "streams",
         "INSERT INTO streammembersinfo (sid, archiveid, isdeleted) VALUES (:sid, :a, 0) "
@@ -122,6 +138,95 @@ async def test_membership_and_the_drive_connection_are_read_for_the_caller(mysql
     assert await repository.is_chat_member(ctx, 4242) and not await repository.is_chat_member(ctx, 4243)
     assert await repository.refresh_token(ctx) == "gAAAA-token"
     assert await repository.refresh_token(_ctx("arch-77")) is None  # same user id, other site
+
+
+@mysql_only
+async def test_the_reader_is_the_account_that_downloaded_the_stored_copy(mysql: MySQL) -> None:
+    alice = _ctx("alice-1")
+    bob = make_ctx(site_id=alice.site_id, archive_id="bob-2")
+    repository, file = DriveMySQLStore(mysql), _file()
+
+    await repository.save_index(alice, file, text_hash="h" * 64, num_pages=None, partial=False)
+    assert await repository.files_read_by(alice) == [file.file_id]
+    assert await repository.files_read_by(bob) == []
+
+    await repository.save_index(bob, file, text_hash="h" * 64, num_pages=None, partial=False)
+    assert await repository.files_read_by(alice) == [] and await repository.files_read_by(bob) == [
+        file.file_id
+    ]
+
+
+async def _last_used(mysql: MySQL, ctx: RequestContext, file_id: str) -> datetime:
+    [row] = await mysql.fetch_all(
+        "streams",
+        "SELECT last_used_at FROM ai_drive_files WHERE siteid = :s AND file_id = :f",
+        {"s": ctx.site_id, "f": file_id},
+        from_primary=True,
+    )
+    return row["last_used_at"]  # type: ignore[no-any-return]
+
+
+async def _age(mysql: MySQL, ctx: RequestContext, file_id: str, sql_interval: str) -> None:
+    await mysql.execute(
+        "streams",
+        f"UPDATE ai_drive_files SET last_used_at = UTC_TIMESTAMP(3) - INTERVAL {sql_interval} "
+        "WHERE siteid = :s AND file_id = :f",
+        {"s": ctx.site_id, "f": file_id},
+    )
+
+
+@mysql_only
+async def test_using_a_file_writes_its_last_use_at_most_once_an_hour(mysql: MySQL) -> None:
+    ctx, repository, file = _ctx(), DriveMySQLStore(mysql), _file()
+    await repository.save_index(ctx, file, text_hash="h" * 64, num_pages=None, partial=False)
+    await _age(mysql, ctx, file.file_id, "2 HOUR")
+    before = await _last_used(mysql, ctx, file.file_id)
+
+    await repository.mark_used(ctx, file.file_id)
+    marked = await _last_used(mysql, ctx, file.file_id)
+    await repository.mark_used(ctx, file.file_id)  # within the hour: no write
+
+    assert marked > before and await _last_used(mysql, ctx, file.file_id) == marked
+
+
+@mysql_only
+async def test_expired_files_are_listed_across_sites_and_deleted_per_site(mysql: MySQL) -> None:
+    old_site, fresh_site = _ctx(), _ctx()
+    repository, file = DriveMySQLStore(mysql), _file()
+    for ctx in (old_site, fresh_site):
+        await repository.save_index(ctx, file, text_hash="h" * 64, num_pages=None, partial=False)
+    await _age(mysql, old_site, file.file_id, "40 DAY")
+
+    expired = await repository.expired_files(days=30, limit=10_000)
+
+    assert (old_site.site_id, file.file_id) in expired and (fresh_site.site_id, file.file_id) not in expired
+    assert len(await repository.expired_files(days=30, limit=1)) == 1  # LIMIT is bound as a number
+    await repository.delete_files(system_context(old_site.site_id, "test"), [file.file_id])
+    assert await repository.file_record(old_site, file.file_id) is None
+    assert await repository.file_record(fresh_site, file.file_id) is not None
+
+
+tls_only = pytest.mark.skipif(not (MYSQL_HOST and MYSQL_SSL_CA), reason="set AI_CORE_TEST_MYSQL_SSL_CA")
+
+
+@tls_only
+async def test_connections_use_tls(mysql: MySQL) -> None:
+    [row] = await mysql.fetch_all("streams", "SHOW SESSION STATUS LIKE 'Ssl_version'", {})
+    assert str(row["Value"]).startswith("TLSv1.")
+
+
+@tls_only
+@pytest.mark.parametrize(
+    "ssl_ca",
+    [pytest.param(certifi.where(), id="untrusted-server-certificate"), pytest.param(None, id="no-tls")],
+)
+async def test_a_server_not_proven_by_the_ca_or_a_plain_connection_is_refused(ssl_ca: str | None) -> None:
+    database = MySQL({"streams": _mysql_config(ssl_ca=ssl_ca)})
+    try:
+        with pytest.raises(AICoreError):
+            await database.fetch_all("streams", "SELECT 1", {})
+    finally:
+        await database.close()
 
 
 # --- OpenSearch ----------------------------------------------------------------------------------
@@ -226,3 +331,65 @@ async def test_old_revisions_are_removed_for_one_site_only(chunks: tuple[ChunkSt
     assert await store.fingerprints(site_a, "gdrive:f", "md5:a") == {}
     assert await store.fingerprints(site_a, "gdrive:f", "md5:b") == {0: "h0"}
     assert await store.fingerprints(site_b, "gdrive:f", "md5:a") == {0: "h0"}  # untouched
+
+
+@opensearch_only
+async def test_deleted_chunks_are_purged_from_the_index(chunks: tuple[ChunkStore, OpenSearch]) -> None:
+    store, _ = chunks
+    ctx = _ctx()
+    for document in ("gdrive:gone", "gdrive:kept"):
+        await store.write(
+            ctx,
+            document,
+            "md5:a",
+            [_chunk(n, f"Row {n}") for n in range(20)],
+            [_vector(n) for n in range(20)],
+        )
+    client = AsyncOpenSearch(hosts=[OPENSEARCH_URL])
+    try:
+        settings = await client.indices.get_settings(index=store._index)
+        merge = settings[store._index]["settings"]["index"]["merge"]["policy"]
+        assert merge["expunge_deletes_allowed"] == "0"  # every segment with a deleted chunk is rewritten
+
+        await store.delete(ctx, ["gdrive:gone"])
+        assert await store.deleted_count() > 0  # a delete only marks them
+        # Kept until the shard's retention lease passes the deletes (about 30 s): the purge's own
+        # timing (first merge PURGE_DELAY_SECONDS later, then its retries) removes them.
+        await asyncio.sleep(PURGE_DELAY_SECONDS)
+        assert await DocumentService(store, None).purge_removed() == 0  # type: ignore[arg-type]
+
+        assert await _deleted_docs(client, store._index) == 0  # gone from the segments
+        assert len(await store.fingerprints(ctx, "gdrive:kept", "md5:a")) == 20
+        assert await store.fingerprints(ctx, "gdrive:gone", "md5:a") == {}
+    finally:
+        await client.close()
+
+
+async def _deleted_docs(client: AsyncOpenSearch, index: str) -> int:
+    await client.indices.refresh(index=index)
+    stats = await client.indices.stats(index=index, metric="docs")
+    return int(stats["indices"][index]["primaries"]["docs"]["deleted"])
+
+
+@mysql_only
+@opensearch_only
+async def test_a_retention_run_deletes_the_record_and_the_chunks(
+    mysql: MySQL, chunks: tuple[ChunkStore, OpenSearch]
+) -> None:
+    store, _ = chunks
+    ctx, repository, file = _ctx(), DriveMySQLStore(mysql), _file()
+    documents = DocumentService(store, None)  # type: ignore[arg-type]  # removing embeds nothing
+    await repository.save_index(ctx, file, text_hash="h" * 64, num_pages=None, partial=False)
+    await store.write(
+        ctx,
+        file.document_id,
+        file.revision,
+        [_chunk(n, f"Row {n}") for n in range(3)],
+        [_vector(n) for n in range(3)],
+    )
+    await _age(mysql, ctx, file.file_id, "40 DAY")
+
+    assert await remove_expired_files(repository, documents, days=30, batch=10_000) >= 1
+
+    assert await repository.file_record(ctx, file.file_id) is None
+    assert await store.fingerprints(ctx, file.document_id, file.revision) == {}

@@ -37,6 +37,8 @@ from ai_core.errors import DatastoreError, UpstreamUnavailableError
 log = logging.getLogger("ai_core.datastores.opensearch")
 
 BULK_BATCH = 500  # documents per bulk request
+# How long an expunge (force merge) request waits; past it the merge goes on in the cluster.
+EXPUNGE_TIMEOUT_SECONDS = 900
 _BULK_ATTEMPTS = 3  # per batch, while the cluster rejects it as too busy (429)
 
 
@@ -118,6 +120,30 @@ class OpenSearch:
         """Make everything written so far searchable (~0.1 s; otherwise within a second)."""
         async with _translated("refresh", index):
             await self._client.indices.refresh(index=index)
+
+    async def put_index_settings(self, index: str, settings: Mapping[str, Any]) -> None:
+        """Change dynamic settings of an existing index."""
+        async with _translated("put index settings", index):
+            await self._client.indices.put_settings(index=index, body=dict(settings))
+
+    async def expunge_deletes(self, index: str) -> None:
+        """Rewrite the index's segments that hold deleted documents, so those documents leave the
+        disk and memory (a delete only marks them). Heavy I/O: run it after deletions, not per
+        request. On a timeout the merge goes on in the cluster."""
+        started = time.perf_counter()
+        async with _translated("expunge deletes", index):
+            await self._client.indices.forcemerge(
+                index=index, only_expunge_deletes=True, request_timeout=EXPUNGE_TIMEOUT_SECONDS
+            )
+        fields = {"index": index, "duration_ms": _ms(started)}
+        log.info("opensearch deletes expunged", extra={"fields": fields})
+
+    async def deleted_documents(self, index: str) -> int:
+        """Deleted documents still in the index's segments (primaries): what a purge has left."""
+        await self.refresh(index)
+        async with _translated("index stats", index):
+            response = await self._client.indices.stats(index=index, metric="docs")
+        return int(response["_all"]["primaries"]["docs"]["deleted"])
 
     # -- unscoped building blocks: for datastores.tenant_index only -------------------------
 

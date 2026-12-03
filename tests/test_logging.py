@@ -9,8 +9,11 @@ from collections.abc import Generator
 from pathlib import Path
 
 import pytest
+from pydantic import BaseModel, ValidationError
 
+from ai_core.errors import NotFoundError
 from ai_core.observability.logging import (
+    _FRAMEWORK_LOGGERS,
     TextFormatter,
     bind_request_context,
     configure_logging,
@@ -19,11 +22,13 @@ from ai_core.observability.logging import (
 )
 from tests.fakes import make_ctx
 
+SECRET = "zqxsecretword"  # stands for a Drive file's text, a user's message or a model's reply
+
 
 @pytest.fixture(autouse=True)
 def _restore_logging() -> Generator[None, None, None]:
     """configure_logging changes the root and framework loggers: put them back after each test."""
-    names = ("", "uvicorn", "uvicorn.error", "uvicorn.access", "gunicorn.error", "gunicorn.access")
+    names = ("", *_FRAMEWORK_LOGGERS, "openai")
     saved = {
         name: (
             logging.getLogger(name).handlers[:],
@@ -82,7 +87,71 @@ def test_traceback_follows_the_line() -> None:
     except ValueError:
         record = logging.LogRecord("t", logging.ERROR, "x.py", 1, "failed", None, sys.exc_info())
     first, *rest = TextFormatter().format(record).splitlines()
-    assert first.endswith("- failed") and rest[-1] == "ValueError: boom"
+    assert first.endswith("- failed") and rest[0] == "Traceback (most recent call last):"
+    assert any("test_traceback_follows_the_line" in line for line in rest)  # where it happened
+    assert rest[-1] == "ValueError (message not logged)"  # a library's message can hold user content
+
+
+class _Arguments(BaseModel):
+    answer: int
+
+
+def test_tracebacks_keep_types_and_frames_but_no_library_message() -> None:
+    """A chained pydantic error (its message holds the input) and a decode error (the text)."""
+    try:
+        try:
+            _Arguments.model_validate({"answer": f"{SECRET} the model wrote this"})
+        except ValidationError as exc:
+            raise ValueError(f"invalid arguments: {SECRET}") from exc
+    except ValueError:
+        chained = logging.LogRecord("t", logging.ERROR, "x.py", 1, "failed", None, sys.exc_info())
+    try:
+        try:
+            (b"\xff" + SECRET.encode()).decode("utf-8")
+        except UnicodeDecodeError:
+            raise NotFoundError("The chat was not found.") from None
+    except NotFoundError:
+        ours = logging.LogRecord("t", logging.ERROR, "x.py", 1, "failed", None, sys.exc_info())
+
+    text = TextFormatter().format(chained)
+    assert SECRET not in text
+    assert "pydantic_core._pydantic_core.ValidationError (message not logged)" in text
+    assert "The above exception was the direct cause of the following exception:" in text
+    assert text.splitlines()[-1] == "ValueError (message not logged)"
+    # ai-core's own errors keep their message: written for users, never with their content.
+    assert (
+        TextFormatter().format(ours).splitlines()[-1]
+        == "ai_core.errors.NotFoundError: The chat was not found."
+    )
+
+
+def test_library_lines_below_warning_never_reach_the_log_whatever_the_level(tmp_path: Path) -> None:
+    configure_logging("DEBUG", tmp_path)
+    # What the SDKs and clients write at debug/info: request options with the prompt, bodies, rows.
+    for name in (
+        "openai._base_client",
+        "anthropic._base_client",
+        "httpx",
+        "httpx2",
+        "httpcore.http11",
+        "opensearch",
+        "sqlalchemy.engine.Engine",
+        "fastmcp.server",
+        "pypdfium2",  # and any library nobody listed: below WARNING only ai-core and the server log
+        "a_future_dependency.client",
+    ):
+        logging.getLogger(name).debug("Request options: %s", {"json_data": {"input": SECRET}})
+        logging.getLogger(name).info("body %s", SECRET)
+    logging.getLogger("openai").setLevel(logging.DEBUG)  # as OPENAI_LOG=debug does at import
+    logging.getLogger("openai._base_client").debug("Request options: %s", SECRET)
+    logging.getLogger("opensearch").warning("POST /ai-documents-v1/_search [status:500]")
+    logging.getLogger("ai_core.test").debug("our own debug line")
+    shutdown_logging()
+
+    text = (tmp_path / "ai-core.log").read_text(encoding="utf-8")
+    assert SECRET not in text
+    assert "[status:500]" in text  # warnings and errors still logged
+    assert "our own debug line" in text  # ai-core's own lines follow AI_CORE_LOG_LEVEL
 
 
 def test_file_output_includes_server_logs_and_request_ids(tmp_path: Path) -> None:

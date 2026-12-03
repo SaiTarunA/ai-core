@@ -1,12 +1,13 @@
 """Application settings, loaded from environment variables prefixed with AI_CORE_.
 
-Each process has its own settings class, so it reads, and requires, only what it uses. v1 has
-one process (api, :8000); workers and phase-2 processes get their own class and file. Values
-are layered, later sources winning:
+Each process has its own settings class, so it requires, and keeps, only what it uses: the api
+process (:8000, `ApiSettings`) and the scheduled jobs (`JobSettings`). Both run on the api servers as
+the same OS user and read the same file, `.env.api` (one copy of each secret; the jobs ignore the
+fields they do not use). Phase-2 processes get their own class and file. Values are layered, later
+sources winning:
 
 1. `<config dir>/.env`: settings common to every process. No secrets.
-2. `<config dir>/.env.api`: the api process's own settings and secrets, readable only by its
-   OS user.
+2. `<config dir>/.env.api`: the api servers' settings and secrets, readable only by their OS user.
 3. Real environment variables.
 
 The config directory is `AI_CORE_CONFIG_DIR` (default: the working directory). Missing files
@@ -90,6 +91,9 @@ class MySQLDatabase(BaseModel):
     # host (plus 20 overflow), and connect_timeout is how long (seconds) a query waits for one.
     connection_limit: int = Field(default=10, ge=1)
     connect_timeout: int = Field(default=30, gt=0)
+    # TLS: path to the CA bundle that signed the servers' certificates. Set: every connection uses
+    # TLS and checks the certificate and the host name. Required outside local.
+    ssl_ca: str | None = None
 
     @field_validator("primary_hosts", "replica_hosts")
     @classmethod
@@ -127,8 +131,8 @@ class EmbeddingSettings(BaseModel):
 
 
 class OpenSearchSettings(BaseModel):
-    """The OpenSearch cluster (vectors and keyword search). The password is a secret: `.env.api`
-    only. Indexes and their tuning are not here: they belong to the features (constants.py)."""
+    """The OpenSearch cluster (vectors and keyword search). The password is a secret: the process env
+    file (`.env.api`) only. Indexes and their tuning belong to the features (constants.py)."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -174,13 +178,52 @@ class GoogleSettings(BaseModel):
 
 # Client name of the in-process agent (context.IN_APP_AGENT_CLIENT); no caller may take it.
 _RESERVED_ISSUERS = frozenset({"in-app-agent"})
+# Client names of scheduled jobs (context.SYSTEM_CLIENT_PREFIX); no caller may take one either.
+_SYSTEM_CLIENT_PREFIX = "system:"
 
 
 # An IPv4 address or a bracketed IPv6 address, then the port: never a host name.
 _BIND = r"^(\d{1,3}(\.\d{1,3}){3}|\[[0-9A-Fa-f:]+\]):\d{1,5}$"
 
 
-class ApiSettings(CommonSettings):
+class DatastoreSettings(CommonSettings):
+    """MySQL and OpenSearch, for the processes that use them (api, jobs). Outside local, both only
+    over TLS (docs/DEPLOYMENT.md)."""
+
+    # MySQL databases this process uses, by name (the name used in code, e.g. "streams").
+    # Per value: AI_CORE_MYSQL__STREAMS__PRIMARY_HOSTS='["10.0.0.5"]', ...__PASSWORD=...
+    mysql: dict[str, MySQLDatabase] = {}
+    # Attempts per host before moving to the next one (DB_FAILOVER_RETRY_COUNT).
+    mysql_failover_retry_count: int = Field(default=3, ge=1, le=10)
+
+    # AI_CORE_OPENSEARCH__HOSTS='["https://search-1:9200"]', ... None when not configured; the env
+    # lines fill it in. Never a default instance: that is built when this module loads, before any
+    # env file is read, and fails (required fields).
+    opensearch: OpenSearchSettings | None = None
+
+    @field_validator("mysql")
+    @classmethod
+    def _database_names(cls, databases: dict[str, MySQLDatabase]) -> dict[str, MySQLDatabase]:
+        for name in databases:
+            if not name.isidentifier() or not name.islower():
+                raise ValueError(f"MySQL database name {name!r} must be lowercase letters, digits, _")
+        return databases
+
+    @model_validator(mode="after")
+    def _check_datastore_tls(self) -> DatastoreSettings:
+        if self.environment != "local":
+            for name, database in self.mysql.items():
+                if not database.ssl_ca:
+                    raise ValueError(f"AI_CORE_MYSQL__{name.upper()}__SSL_CA must be set outside local (TLS)")
+            if self.opensearch is not None:
+                if any(not host.lower().startswith("https://") for host in self.opensearch.hosts):
+                    raise ValueError("AI_CORE_OPENSEARCH__HOSTS must all be https:// outside local")
+                if not self.opensearch.verify_certs:
+                    raise ValueError("AI_CORE_OPENSEARCH__VERIFY_CERTS=false is only allowed in local")
+        return self
+
+
+class ApiSettings(DatastoreSettings):
     """The api process (:8000): REST API for trusted callers (v1: the Node backend), in-app agent."""
 
     enable_api_docs: bool = False  # never enable outside local development
@@ -201,36 +244,19 @@ class ApiSettings(CommonSettings):
     user_token_max_lifetime_seconds: int = Field(default=60, gt=0, le=60)
     user_token_clock_skew_seconds: int = Field(default=5, ge=0, le=30)
 
-    # MySQL databases this process uses, by name (the name used in code, e.g. "streams").
-    # Per value: AI_CORE_MYSQL__STREAMS__PRIMARY_HOSTS='["10.0.0.5"]', ...__PASSWORD=...
-    mysql: dict[str, MySQLDatabase] = {}
-    # Attempts per host before moving to the next one (DB_FAILOVER_RETRY_COUNT).
-    mysql_failover_retry_count: int = Field(default=3, ge=1, le=10)
-
     # Language models: AI_CORE_LLM__OPENAI_API_KEY=..., AI_CORE_LLM__FORCE_MODEL=...
     llm: LLMSettings = LLMSettings()
     # Embedding models, with their own keys: AI_CORE_EMBEDDINGS__OPENAI_API_KEY=...
     embeddings: EmbeddingSettings = EmbeddingSettings()
 
-    # Both required outside local (Google Drive needs them):
-    # AI_CORE_OPENSEARCH__HOSTS='["https://search-1:9200"]', AI_CORE_GOOGLE__CLIENT_ID=...
-    # None when not configured; the env lines above fill them in. Never a default instance: that
-    # is built when this module loads, before any env file is read, and fails (required fields).
-    opensearch: OpenSearchSettings | None = None
+    # Google Drive: AI_CORE_GOOGLE__CLIENT_ID=... Required outside local, with AI_CORE_OPENSEARCH__...
+    # (None when not configured, as `opensearch`).
     google: GoogleSettings | None = None
-
-    @field_validator("mysql")
-    @classmethod
-    def _database_names(cls, databases: dict[str, MySQLDatabase]) -> dict[str, MySQLDatabase]:
-        for name in databases:
-            if not name.isidentifier() or not name.islower():
-                raise ValueError(f"MySQL database name {name!r} must be lowercase letters, digits, _")
-        return databases
 
     @model_validator(mode="after")
     def _check_environment_rules(self) -> ApiSettings:
         for key_id, entry in self.user_token_keys.items():
-            if entry.issuer in _RESERVED_ISSUERS:
+            if entry.issuer in _RESERVED_ISSUERS or entry.issuer.startswith(_SYSTEM_CLIENT_PREFIX):
                 raise ValueError(f"AI_CORE_USER_TOKEN_KEYS[{key_id!r}]: issuer name is reserved")
             try:
                 load_es256_public_key(entry.public_key)
@@ -260,6 +286,22 @@ class ApiSettings(CommonSettings):
         return self
 
 
+class JobSettings(DatastoreSettings):
+    """The scheduled jobs (v1: Drive retention, entrypoints/drive_retention.py, started by a systemd
+    timer on the api servers). They read `.env.api` too, but keep only these fields: MySQL,
+    OpenSearch and the retention period; no model keys, no Google secrets, no user tokens."""
+
+    # Google Drive data (a file's record, summary, text and embeddings) is deleted once the file
+    # has not been used for this many days (docs/google_drive/README.md §5). The privacy policy states it.
+    drive_retention_days: int = Field(default=30, ge=1, le=365)
+
+    @model_validator(mode="after")
+    def _check_job_rules(self) -> JobSettings:
+        if not self.mysql or self.opensearch is None:
+            raise ValueError("AI_CORE_MYSQL__... and AI_CORE_OPENSEARCH__... must be set: the jobs use both")
+        return self
+
+
 def load_es256_public_key(text: str) -> ec.EllipticCurvePublicKey:
     """Parse a P-256 public key given as PEM or as single-line base64 DER. Rejects anything else."""
     try:
@@ -277,3 +319,8 @@ def load_es256_public_key(text: str) -> ec.EllipticCurvePublicKey:
 @lru_cache
 def get_api_settings() -> ApiSettings:
     return ApiSettings(_env_file=env_files(API_ENV_FILE))  # type: ignore[call-arg]
+
+
+@lru_cache
+def get_job_settings() -> JobSettings:
+    return JobSettings(_env_file=env_files(API_ENV_FILE))  # type: ignore[call-arg]

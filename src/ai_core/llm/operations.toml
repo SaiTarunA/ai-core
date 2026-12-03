@@ -12,6 +12,7 @@
 #
 # Fields (models and prices: llm/catalog.py):
 #   model = "gpt-6-luna"
+#   fallback_model = "gpt-6-luna"   # used when model's provider has no API key on this server
 #   max_output_tokens = 1000
 #   temperature = 0.2          # non-reasoning OpenAI models only; ignored by others
 #   effort = "low"             # none | minimal | low | medium | high | xhigh | max
@@ -48,9 +49,23 @@ max_output_tokens = 6000
 effort = "low"
 web_search = true
 
-# Summary of a Google Drive file (features/drive), also each part's summary for long files.
-# gpt-6-luna: as accurate as gpt-6-sol for summaries, faster and far cheaper. A summary extracts;
-# it needs no reasoning.
-[operations.drive_summary]
+# Answers a question about the attached Google Drive file from its 5 best-matching passages (TOP_K)
+# (features/luna_chat, drive_file_search). OpenAI: it runs in the session's conversation. No web
+# search: the answer comes from the file only.
+[operations.drive_file_search]
 model = "gpt-6-luna"
+max_output_tokens = 3000
+effort = "low"
+
+# Summary of a Google Drive file (features/google_drive), also each part's summary for long files.
+# Claude Haiku 5.5 (2026-12-02): reads PDFs and text files whole through Anthropic's Files API (page
+# images included); other formats as extracted text. $0.10/$0.50 per 1M tokens up to 100k input
+# tokens per call, 5x above. Claude's thinking counts against the output cap, which the catalog
+# raises to 4096 for models that think. Effort "low" (from [defaults]): measured 2026-12-02 on
+# gpt-6-luna, "none" ran past the 250-word limit, "low" kept to it.
+# A server with only the OpenAI key uses fallback_model; to switch for good, make gpt-6-luna the
+# model. OpenAI takes no files here, so every format is then summarised from its extracted text.
+[operations.drive_summary]
+model = "claude-haiku-5-5"
+fallback_model = "gpt-6-luna"
 max_output_tokens = 1500

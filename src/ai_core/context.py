@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 # RequestContext.client for tool calls made by the in-app agent, acting for the REST caller's user.
 # (For REST calls, `client` is the calling service's issuer name, e.g. "streams-node".)
 IN_APP_AGENT_CLIENT = "in-app-agent"
+# RequestContext.client of a scheduled job is this prefix and the job's name (system_context).
+SYSTEM_CLIENT_PREFIX = "system:"
 
 
 def new_request_id() -> str:
@@ -18,8 +20,9 @@ def new_request_id() -> str:
 class RequestContext:
     """Who is calling, and for which site.
 
-    Built only by the auth layer from a verified token. Never construct it from request
-    arguments, query parameters, headers set by other services, or anything an LLM produced.
+    Built only by the auth layer from a verified token, or by `system_context` for a scheduled
+    job. Never construct it from request arguments, query parameters, headers set by other
+    services, or anything an LLM produced.
 
     Ids use the Streams names: `site_id` is the tenant (siteid); `archive_id` is the user
     (im_archiveid, globally unique, the id to key user data on); `agent_id` is the user's
@@ -37,3 +40,15 @@ class RequestContext:
     site_name: str
     client: str
     request_id: str = field(default_factory=new_request_id)
+
+
+def system_context(site_id: str, job: str) -> RequestContext:
+    """A site-only context for a scheduled job, never for a request (ARCHITECTURE §5 and §14,
+    2026-12-02: the one exception to "only from a verified token"). `site_id` must come from
+    ai-core's own stored rows, never from a caller or a model. It has no user: queries scoped to a
+    user (`Scope.USER`) match nothing, and its `client` ("system:<job>") names the job in logs."""
+    if not site_id:
+        raise ValueError("A system context needs a site.")
+    return RequestContext(
+        site_id=site_id, archive_id="", agent_id="", site_name="", client=f"{SYSTEM_CLIENT_PREFIX}{job}"
+    )

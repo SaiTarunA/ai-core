@@ -34,6 +34,15 @@ class ProviderState:
 
 
 @dataclass(frozen=True, slots=True)
+class FileInput:
+    """A file uploaded to a provider for a call, sent with a user message. Only
+    `LLMGateway.attach_file` creates one (and deletes the upload afterwards); never from a request."""
+
+    file_id: str
+    provider: str
+
+
+@dataclass(frozen=True, slots=True)
 class Message:
     role: Role
     text: str = ""
@@ -41,10 +50,11 @@ class Message:
     tool_call_id: str = ""  # tool_result: which call this answers
     is_error: bool = False  # tool_result: the tool failed
     provider_state: ProviderState | None = None
+    files: tuple[FileInput, ...] = ()  # user: files the model reads before the text
 
     @classmethod
-    def user(cls, text: str) -> Message:
-        return cls("user", text)
+    def user(cls, text: str, *, files: tuple[FileInput, ...] = ()) -> Message:
+        return cls("user", text, files=files)
 
     @classmethod
     def tool_result(cls, tool_call_id: str, text: str, *, is_error: bool = False) -> Message:

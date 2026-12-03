@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Protocol
 
 from ai_core.llm.catalog import ModelSpec, ReasoningPlan
@@ -38,6 +39,7 @@ class ProviderRequest:
 
 class LLMProvider(Protocol):
     name: str
+    supports_files: bool  # upload_file and FileInput in messages (Anthropic's Files API)
 
     async def generate(self, request: ProviderRequest) -> LLMResponse: ...
 
@@ -62,6 +64,19 @@ class LLMProvider(Protocol):
     async def add_conversation_items(self, conversation_id: str, messages: Sequence[Message]) -> None:
         """Adds user/assistant text turns to a conversation (a reply made without a model call in it,
         e.g. a cached summary), so later calls in the conversation see them."""
+        ...
+
+    async def upload_file(
+        self, path: Path, *, filename: str, media_type: str, expires_in_seconds: int
+    ) -> str:
+        """Stores the file at `path` at the provider (streamed, never whole in memory) under
+        `filename`, for later calls; its id. The provider deletes it after
+        `expires_in_seconds` even if `delete_file` is never called. Raises LLMError where the
+        provider takes no files."""
+        ...
+
+    async def delete_file(self, file_id: str) -> None:
+        """Deletes an uploaded file; a file already gone is not an error."""
         ...
 
     async def close(self) -> None: ...

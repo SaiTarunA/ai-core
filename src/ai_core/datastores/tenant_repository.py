@@ -110,6 +110,18 @@ class TenantRepository:
     async def _execute(self, ctx: RequestContext, query: Query, /, **params: Any) -> ExecuteResult:
         return await _logged(query, self._mysql.execute(query.database, query.sql, _bind(ctx, query, params)))
 
+    async def _fetch_all_unscoped(
+        self, query: Query, /, *, from_primary: bool = False, **params: Any
+    ) -> list[dict[str, Any]]:
+        """An UNSCOPED query, run with no caller (a scheduled job's listing across sites). It binds
+        no identity, so it cannot use :site_id, :archive_id or :agent_id."""
+        return await _logged(
+            query,
+            self._mysql.fetch_all(
+                query.database, query.sql, _bind_unscoped(query, params), from_primary=from_primary
+            ),
+        )
+
 
 async def _logged(query: Query, call: Awaitable[T]) -> T:
     """Runs the query; on failure, logs which database and tables it was for (the MySQL layer logs
@@ -132,11 +144,29 @@ async def _logged(query: Query, call: Awaitable[T]) -> T:
 
 
 def _bind(ctx: RequestContext, query: Query, params: Mapping[str, Any]) -> dict[str, Any]:
+    _check_params(query, params)
+    identity = RESERVED_PARAMS & query.placeholders
+    if identity - {"site_id"} and not ctx.archive_id:
+        # A scheduled job's context (context.system_context) has a site but no user.
+        raise ValueError("This query is for a user; a context without one cannot run it.")
+    caller = {"site_id": ctx.site_id, "archive_id": ctx.archive_id, "agent_id": ctx.agent_id}
+    return {**params, **{name: caller[name] for name in identity}}
+
+
+def _bind_unscoped(query: Query, params: Mapping[str, Any]) -> dict[str, Any]:
+    if query.scope is not Scope.UNSCOPED:
+        raise ValueError("Only an unscoped query runs without a caller.")
+    if RESERVED_PARAMS & query.placeholders:
+        raise ValueError("A query run without a caller cannot use identity placeholders.")
+    _check_params(query, params)
+    return dict(params)
+
+
+def _check_params(query: Query, params: Mapping[str, Any]) -> None:
+    """The caller passes every value but the identity ones, which only RequestContext gives."""
     reserved = RESERVED_PARAMS & params.keys()
     if reserved:
         raise ValueError(f"{sorted(reserved)} are bound from RequestContext; do not pass them.")
     missing = query.placeholders - RESERVED_PARAMS - params.keys()
     if missing:
         raise ValueError(f"Missing query parameters: {sorted(missing)}.")
-    caller = {"site_id": ctx.site_id, "archive_id": ctx.archive_id, "agent_id": ctx.agent_id}
-    return {**params, **{name: caller[name] for name in RESERVED_PARAMS & query.placeholders}}
